@@ -1,0 +1,1446 @@
+/* Pure-Browser CAD Engine for Netlify Static Deployment (Zero Backend Needed)
+ * - Direct DWG parsing via @mlightcad/libredwg-web (WebAssembly)
+ * - Full ASCII DXF parser (Korean EUC-KR/UTF-8, BLOCKS, DIMENSION, LEADER, MTEXT, LWPOLYLINE bulges)
+ * - Fast Sweep-and-Prune island builder & auto-clusterer
+ * - 100% Vector SVG A4/A3 Print & Save-as-PDF sheet renderer with Notes box & Sheet-Metal Title Block
+ * - Pure-JS cleaned DXF exporter & built-in sample messy drawing generator
+ */
+(() => {
+  "use strict";
+
+  const PAPER_MM = { A4: [210, 297], A3: [297, 420] };
+  const STANDARD_SCALES = [
+    0.5, 1, 1.5, 2, 2.5, 3, 4, 5, 6, 7.5, 8, 10, 12, 15, 20, 25, 30, 40, 50,
+    60, 75, 100, 125, 150, 200, 250, 300, 400, 500, 750, 1000, 2000,
+  ];
+
+  // Basic AutoCAD Color Index (ACI) table
+  const ACI_HEX = {
+    1: "#ff0000", 2: "#ffff00", 3: "#00ff00", 4: "#00ffff",
+    5: "#0000ff", 6: "#ff00ff", 7: "#f8fafc", 8: "#808080", 9: "#c0c0c0",
+    10: "#ff0000", 30: "#ff7f00", 40: "#ffbf00", 50: "#ffff00",
+    70: "#7fff00", 90: "#00ff00", 130: "#00ffff", 150: "#007fff",
+    170: "#0000ff", 210: "#ff00ff", 250: "#333333", 251: "#505050",
+    252: "#696969", 253: "#828282", 254: "#bebebe", 255: "#ffffff",
+  };
+
+  function aciToHex(aci) {
+    const a = Math.abs(Number(aci) || 0);
+    if (!a || a === 256 || a === 257) return "#e2e8f0";
+    if (ACI_HEX[a]) return ACI_HEX[a];
+    // Approximate hue for remaining ACI indices 10..249
+    if (a >= 10 && a <= 249) {
+      const hue = ((a - 10) / 240) * 360;
+      return hslToHex(hue, 80, a % 2 === 0 ? 55 : 40);
+    }
+    return "#e2e8f0";
+  }
+
+  function hslToHex(h, s, l) {
+    s /= 100; l /= 100;
+    const k = (n) => (n + h / 30) % 12;
+    const a = s * Math.min(l, 1 - l);
+    const f = (n) => Math.round(255 * (l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)))));
+    return `#${f(0).toString(16).padStart(2, "0")}${f(8).toString(16).padStart(2, "0")}${f(4).toString(16).padStart(2, "0")}`;
+  }
+
+  function normalizeCadText(raw) {
+    if (!raw) return "";
+    let s = String(raw);
+    // Decode AutoCAD \U+XXXX and \M+nXXXX escapes
+    s = s.replace(/\\U\+([0-9A-Fa-f]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    s = s
+      .replace(/%%c/gi, "Ø")
+      .replace(/%%d/gi, "°")
+      .replace(/%%p/gi, "±")
+      .replace(/\u2205/g, "Ø")
+      .replace(/\u2300/g, "Ø");
+    return s.trim();
+  }
+
+  function cleanMtext(raw) {
+    if (!raw) return "";
+    let s = String(raw);
+    s = s.replace(/\\P/g, "\n").replace(/\\~/g, " ");
+    // Handle stacked fractions \Snum^den;
+    s = s.replace(/\\S([^;^#\/]+)[\^#\/]([^;]*);/g, "$1/$2");
+    // Strip formatting tags like \fMalgun|b0|i0; \H1.2x; \C1; \W0.8; \A1; \Q15; \T1; \O \L
+    s = s.replace(/\\[A-Za-z][^;]*;/g, "");
+    s = s.replace(/\\[LlOoKk]/g, "");
+    s = s.replace(/[{}]/g, "");
+    return normalizeCadText(s);
+  }
+
+  function bboxFromPts(pts) {
+    if (!pts || !pts.length) return null;
+    let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+    for (let i = 0; i < pts.length; i++) {
+      const x = pts[i][0], y = pts[i][1];
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      if (x < minx) minx = x;
+      if (y < miny) miny = y;
+      if (x > maxx) maxx = x;
+      if (y > maxy) maxy = y;
+    }
+    return Number.isFinite(minx) ? [minx, miny, maxx, maxy] : null;
+  }
+
+  function arcPoints(cx, cy, r, startDeg, endDeg, segments = 28) {
+    let sweep = (endDeg - startDeg) % 360;
+    if (sweep <= 1e-6) sweep += 360;
+    const n = Math.max(6, Math.ceil((segments * sweep) / 360));
+    const pts = [];
+    for (let i = 0; i <= n; i++) {
+      const ang = ((startDeg + (sweep * i) / n) * Math.PI) / 180;
+      pts.push([+(cx + r * Math.cos(ang)).toFixed(3), +(cy + r * Math.sin(ang)).toFixed(3)]);
+    }
+    return pts;
+  }
+
+  function bulgeArcPoints(p1, p2, bulge) {
+    const dx = p2[0] - p1[0];
+    const dy = p2[1] - p1[1];
+    const chord = Math.hypot(dx, dy);
+    if (chord < 1e-6 || Math.abs(bulge) < 1e-5) return [p1, p2];
+    const theta = 4 * Math.atan(bulge);
+    const r = Math.abs(chord / (2 * Math.sin(theta / 2)));
+    const mx = (p1[0] + p2[0]) * 0.5;
+    const my = (p1[1] + p2[1]) * 0.5;
+    const h = r * Math.cos(theta / 2) * (bulge > 0 ? 1 : -1);
+    const nx = -dy / chord;
+    const ny = dx / chord;
+    const cx = mx + nx * h;
+    const cy = my + ny * h;
+    const a1 = Math.atan2(p1[1] - cy, p1[0] - cx);
+    const steps = Math.max(6, Math.ceil((Math.abs(theta) / (Math.PI * 2)) * 28));
+    const pts = [];
+    for (let i = 0; i <= steps; i++) {
+      const a = a1 + (theta * i) / steps;
+      pts.push([+(cx + r * Math.cos(a)).toFixed(3), +(cy + r * Math.sin(a)).toFixed(3)]);
+    }
+    return pts;
+  }
+
+  function applyTransform(x, y, xf) {
+    if (!xf) return [x, y];
+    const sx = x * xf.sx;
+    const sy = y * xf.sy;
+    const rx = sx * xf.cos - sy * xf.sin;
+    const ry = sx * xf.sin + sy * xf.cos;
+    return [rx + xf.tx, ry + xf.ty];
+  }
+
+  function combineTransform(parent, child) {
+    if (!parent) return child;
+    const [tx, ty] = applyTransform(child.tx, child.ty, parent);
+    const rot = parent.rot + child.rot;
+    const rad = (rot * Math.PI) / 180;
+    return {
+      tx, ty,
+      sx: parent.sx * child.sx,
+      sy: parent.sy * child.sy,
+      rot,
+      cos: Math.cos(rad),
+      sin: Math.sin(rad),
+    };
+  }
+
+  // =========================================================================
+  // 1. Full ASCII DXF Parser in Pure JS (UTF-8 & Korean EUC-KR/CP949)
+  // =========================================================================
+  function decodeDxfBuffer(arrayBuffer) {
+    const bytes = new Uint8Array(arrayBuffer);
+    // Try strict UTF-8 first; if invalid UTF-8 sequences exist (common in Korean AutoCAD DXFs), use euc-kr/cp949!
+    try {
+      const strict = new TextDecoder("utf-8", { fatal: true });
+      return strict.decode(bytes);
+    } catch (_) {
+      try {
+        return new TextDecoder("euc-kr").decode(bytes);
+      } catch (__) {
+        return new TextDecoder("utf-8").decode(bytes);
+      }
+    }
+  }
+
+  function parseDxfInBrowser(arrayBuffer, filename) {
+    const text = decodeDxfBuffer(arrayBuffer);
+    const rawLines = text.split(/\r?\n/);
+    const nLines = rawLines.length;
+
+    let pos = 0;
+    function nextPair() {
+      while (pos + 1 < nLines) {
+        const cStr = rawLines[pos++].trim();
+        const val = rawLines[pos++].trim();
+        if (cStr === "") continue;
+        const code = parseInt(cStr, 10);
+        if (!Number.isNaN(code)) return [code, val];
+      }
+      return null;
+    }
+
+    const header = { insunits: 4, version: "DXF" };
+    const layerMeta = new Map(); // name -> { color, off, frozen }
+    const blocks = new Map();    // blockName -> { baseX, baseY, rawEntities: [] }
+    const mspRaw = [];
+
+    let section = "";
+    let pair = nextPair();
+
+    function readRawEntity(firstType) {
+      const e = { type: firstType, pairs: [] };
+      while (true) {
+        pair = nextPair();
+        if (!pair || pair[0] === 0) break;
+        e.pairs.push(pair);
+      }
+      return e;
+    }
+
+    while (pair) {
+      if (pair[0] === 0 && pair[1] === "SECTION") {
+        pair = nextPair();
+        section = pair && pair[0] === 2 ? pair[1].toUpperCase() : "";
+        pair = nextPair();
+
+        if (section === "HEADER") {
+          let curVar = "";
+          while (pair && !(pair[0] === 0 && pair[1] === "ENDSEC")) {
+            if (pair[0] === 9) curVar = pair[1];
+            else if (curVar === "$INSUNITS" && pair[0] === 70) header.insunits = parseInt(pair[1], 10) || 4;
+            else if (curVar === "$ACADVER" && pair[0] === 1) header.version = pair[1];
+            pair = nextPair();
+          }
+        } else if (section === "TABLES") {
+          while (pair && !(pair[0] === 0 && pair[1] === "ENDSEC")) {
+            if (pair[0] === 0 && pair[1] === "LAYER") {
+              let lname = "", lcol = 7, lflag = 0;
+              pair = nextPair();
+              while (pair && pair[0] !== 0) {
+                if (pair[0] === 2) lname = pair[1];
+                else if (pair[0] === 62) lcol = parseInt(pair[1], 10);
+                else if (pair[0] === 70) lflag = parseInt(pair[1], 10);
+                pair = nextPair();
+              }
+              if (lname) {
+                layerMeta.set(lname, {
+                  color: aciToHex(Math.abs(lcol)),
+                  off: lcol < 0,
+                  frozen: (lflag & 1) !== 0,
+                });
+              }
+              continue;
+            }
+            pair = nextPair();
+          }
+        } else if (section === "BLOCKS") {
+          while (pair && !(pair[0] === 0 && pair[1] === "ENDSEC")) {
+            if (pair[0] === 0 && pair[1] === "BLOCK") {
+              let bname = "", bx = 0, by = 0;
+              pair = nextPair();
+              while (pair && pair[0] !== 0) {
+                if (pair[0] === 2) bname = pair[1];
+                else if (pair[0] === 10) bx = parseFloat(pair[1]) || 0;
+                else if (pair[0] === 20) by = parseFloat(pair[1]) || 0;
+                pair = nextPair();
+              }
+              const ents = [];
+              while (pair && !(pair[0] === 0 && (pair[1] === "ENDBLK" || pair[1] === "ENDSEC"))) {
+                if (pair[0] === 0) {
+                  const et = pair[1];
+                  if (et === "POLYLINE") {
+                    const pl = readRawEntity(et);
+                    pl.vertices = [];
+                    while (pair && pair[0] === 0 && pair[1] === "VERTEX") {
+                      pl.vertices.push(readRawEntity("VERTEX"));
+                    }
+                    if (pair && pair[0] === 0 && pair[1] === "SEQEND") readRawEntity("SEQEND");
+                    ents.push(pl);
+                  } else {
+                    ents.push(readRawEntity(et));
+                  }
+                  continue;
+                }
+                pair = nextPair();
+              }
+              if (bname) blocks.set(bname, { baseX: bx, baseY: by, rawEntities: ents });
+              if (pair && pair[0] === 0 && pair[1] === "ENDBLK") {
+                pair = nextPair();
+                while (pair && pair[0] !== 0) pair = nextPair();
+              }
+              continue;
+            }
+            pair = nextPair();
+          }
+        } else if (section === "ENTITIES") {
+          while (pair && !(pair[0] === 0 && pair[1] === "ENDSEC")) {
+            if (pair[0] === 0) {
+              const et = pair[1];
+              if (et === "POLYLINE") {
+                const pl = readRawEntity(et);
+                pl.vertices = [];
+                while (pair && pair[0] === 0 && pair[1] === "VERTEX") {
+                  pl.vertices.push(readRawEntity("VERTEX"));
+                }
+                if (pair && pair[0] === 0 && pair[1] === "SEQEND") readRawEntity("SEQEND");
+                mspRaw.push(pl);
+              } else {
+                mspRaw.push(readRawEntity(et));
+              }
+              continue;
+            }
+            pair = nextPair();
+          }
+        } else {
+          while (pair && !(pair[0] === 0 && pair[1] === "ENDSEC")) pair = nextPair();
+        }
+      }
+      pair = nextPair();
+    }
+
+    // Normalize raw entities into our standard primitive array
+    const entities = [];
+    let nextId = 1;
+
+    function resolveEntityColor(aci, trueColor, layerName, inheritedColor) {
+      if (trueColor) {
+        const r = (trueColor >> 16) & 255;
+        const g = (trueColor >> 8) & 255;
+        const b = trueColor & 255;
+        return `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`;
+      }
+      if (aci === 0 && inheritedColor) return inheritedColor;
+      if (aci === undefined || aci === null || aci === 256) {
+        const lm = layerMeta.get(layerName);
+        return lm ? lm.color : "#e2e8f0";
+      }
+      return aciToHex(aci);
+    }
+
+    function emitRaw(raw, xf, inhLayer, inhColor, blockHint, role, depth) {
+      if (depth > 8) return;
+      const p = raw.pairs;
+      let layer = "0", aci = 256, trueColor = 0, linetype = "", invisible = 0, paperSpace = 0, handle = "";
+
+      for (let i = 0; i < p.length; i++) {
+        const [c, v] = p[i];
+        if (c === 8) layer = v;
+        else if (c === 62) aci = parseInt(v, 10);
+        else if (c === 420) trueColor = parseInt(v, 10);
+        else if (c === 6) linetype = v.toUpperCase();
+        else if (c === 60) invisible = parseInt(v, 10);
+        else if (c === 67) paperSpace = parseInt(v, 10);
+        else if (c === 5) handle = v;
+      }
+
+      if (depth === 0 && paperSpace === 1) return; // Skip Paper Space entities
+      if (invisible === 1) return;
+      if (layer === "0" && inhLayer) layer = inhLayer;
+      const lm = layerMeta.get(layer);
+      if (lm && (lm.off || lm.frozen)) return;
+
+      const color = resolveEntityColor(aci, trueColor, layer, inhColor);
+      const dashed = /DASH|HIDDEN|CENTER|PHANTOM|DOT/.test(linetype);
+
+      function push(item) {
+        if (!item.bbox) return;
+        const [x0, y0, x1, y1] = item.bbox;
+        if (![x0, y0, x1, y1].every(Number.isFinite)) return;
+        item.id = nextId++;
+        item.layer = layer;
+        item.color = color;
+        item.dashed = dashed;
+        item.role = item.role || role;
+        item.cx = +((x0 + x1) * 0.5).toFixed(3);
+        item.cy = +((y0 + y1) * 0.5).toFixed(3);
+        item.bbox = [+x0.toFixed(3), +y0.toFixed(3), +x1.toFixed(3), +y1.toFixed(3)];
+        if (blockHint) item.block = blockHint;
+        entities.push(item);
+      }
+
+      const t = raw.type;
+      if (t === "LINE") {
+        let x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        for (const [c, v] of p) {
+          if (c === 10) x1 = parseFloat(v) || 0;
+          else if (c === 20) y1 = parseFloat(v) || 0;
+          else if (c === 11) x2 = parseFloat(v) || 0;
+          else if (c === 21) y2 = parseFloat(v) || 0;
+        }
+        const pts = [applyTransform(x1, y1, xf), applyTransform(x2, y2, xf)];
+        push({ type: "polyline", pts, closed: false, bbox: bboxFromPts(pts) });
+      } else if (t === "LWPOLYLINE") {
+        const verts = [];
+        let cur = null, flags = 0;
+        for (const [c, v] of p) {
+          if (c === 70) flags = parseInt(v, 10) || 0;
+          else if (c === 10) {
+            if (cur) verts.push(cur);
+            cur = { x: parseFloat(v) || 0, y: 0, b: 0 };
+          } else if (c === 20 && cur) cur.y = parseFloat(v) || 0;
+          else if (c === 42 && cur) cur.b = parseFloat(v) || 0;
+        }
+        if (cur) verts.push(cur);
+        if (verts.length < 2) return;
+        const closed = (flags & 1) !== 0;
+        const pts = [];
+        const segCount = closed ? verts.length : verts.length - 1;
+        for (let i = 0; i < segCount; i++) {
+          const v1 = verts[i];
+          const v2 = verts[(i + 1) % verts.length];
+          const a = applyTransform(v1.x, v1.y, xf);
+          const b = applyTransform(v2.x, v2.y, xf);
+          if (Math.abs(v1.b) > 1e-5) {
+            const arcP = bulgeArcPoints(a, b, v1.b);
+            for (let k = i === 0 ? 0 : 1; k < arcP.length; k++) pts.push(arcP[k]);
+          } else {
+            if (i === 0) pts.push(a);
+            pts.push(b);
+          }
+        }
+        push({ type: "polyline", pts, closed, bbox: bboxFromPts(pts) });
+      } else if (t === "POLYLINE" && raw.vertices) {
+        let flags = 0;
+        for (const [c, v] of p) if (c === 70) flags = parseInt(v, 10) || 0;
+        const closed = (flags & 1) !== 0;
+        const pts = [];
+        for (const vtx of raw.vertices) {
+          let x = 0, y = 0;
+          for (const [c, v] of vtx.pairs) {
+            if (c === 10) x = parseFloat(v) || 0;
+            else if (c === 20) y = parseFloat(v) || 0;
+          }
+          pts.push(applyTransform(x, y, xf));
+        }
+        if (closed && pts.length >= 2) pts.push(pts[0]);
+        if (pts.length >= 2) push({ type: "polyline", pts, closed, bbox: bboxFromPts(pts) });
+      } else if (t === "CIRCLE") {
+        let cx = 0, cy = 0, r = 0;
+        for (const [c, v] of p) {
+          if (c === 10) cx = parseFloat(v) || 0;
+          else if (c === 20) cy = parseFloat(v) || 0;
+          else if (c === 40) r = parseFloat(v) || 0;
+        }
+        const scaleR = xf ? Math.abs(xf.sx) : 1;
+        const rr = r * scaleR;
+        if (rr > 1e-5) {
+          const [tx, ty] = applyTransform(cx, cy, xf);
+          push({ type: "circle", x: +tx.toFixed(3), y: +ty.toFixed(3), r: +rr.toFixed(3), bbox: [tx - rr, ty - rr, tx + rr, ty + rr] });
+        }
+      } else if (t === "ARC") {
+        let cx = 0, cy = 0, r = 0, sa = 0, ea = 360;
+        for (const [c, v] of p) {
+          if (c === 10) cx = parseFloat(v) || 0;
+          else if (c === 20) cy = parseFloat(v) || 0;
+          else if (c === 40) r = parseFloat(v) || 0;
+          else if (c === 50) sa = parseFloat(v) || 0;
+          else if (c === 51) ea = parseFloat(v) || 0;
+        }
+        if (r > 1e-5) {
+          const pts = arcPoints(cx, cy, r, sa, ea, 24).map((pt) => applyTransform(pt[0], pt[1], xf));
+          push({ type: "polyline", pts, closed: false, bbox: bboxFromPts(pts) });
+        }
+      } else if (t === "ELLIPSE") {
+        let cx = 0, cy = 0, mx = 1, my = 0, ratio = 1, sp = 0, ep = Math.PI * 2;
+        for (const [c, v] of p) {
+          if (c === 10) cx = parseFloat(v) || 0;
+          else if (c === 20) cy = parseFloat(v) || 0;
+          else if (c === 11) mx = parseFloat(v) || 0;
+          else if (c === 21) my = parseFloat(v) || 0;
+          else if (c === 40) ratio = parseFloat(v) || 1;
+          else if (c === 41) sp = parseFloat(v) || 0;
+          else if (c === 42) ep = parseFloat(v) || Math.PI * 2;
+        }
+        const a = Math.hypot(mx, my);
+        const b = a * ratio;
+        const rot = Math.atan2(my, mx);
+        const steps = 28;
+        const sweep = ep > sp ? ep - sp : Math.PI * 2;
+        const pts = [];
+        for (let i = 0; i <= steps; i++) {
+          const ang = sp + (sweep * i) / steps;
+          const lx = a * Math.cos(ang);
+          const ly = b * Math.sin(ang);
+          const wx = cx + lx * Math.cos(rot) - ly * Math.sin(rot);
+          const wy = cy + lx * Math.sin(rot) + ly * Math.cos(rot);
+          pts.push(applyTransform(wx, wy, xf));
+        }
+        push({ type: "polyline", pts, closed: false, bbox: bboxFromPts(pts) });
+      } else if (t === "SPLINE") {
+        const fitPts = [];
+        const ctrlPts = [];
+        let fx = null, cxp = null;
+        for (const [c, v] of p) {
+          if (c === 11) fx = parseFloat(v) || 0;
+          else if (c === 21 && fx !== null) { fitPts.push(applyTransform(fx, parseFloat(v) || 0, xf)); fx = null; }
+          else if (c === 10) cxp = parseFloat(v) || 0;
+          else if (c === 20 && cxp !== null) { ctrlPts.push(applyTransform(cxp, parseFloat(v) || 0, xf)); cxp = null; }
+        }
+        const pts = fitPts.length >= 2 ? fitPts : ctrlPts;
+        if (pts.length >= 2) push({ type: "polyline", pts, closed: false, bbox: bboxFromPts(pts) });
+      } else if (t === "LEADER") {
+        const pts = [];
+        let lx = null;
+        for (const [c, v] of p) {
+          if (c === 10) lx = parseFloat(v) || 0;
+          else if (c === 20 && lx !== null) { pts.push(applyTransform(lx, parseFloat(v) || 0, xf)); lx = null; }
+        }
+        if (pts.length >= 2) {
+          push({ type: "polyline", role: "dim", pts, closed: false, bbox: bboxFromPts(pts) });
+        }
+      } else if (t === "SOLID" || t === "3DFACE" || t === "TRACE") {
+        const coords = {};
+        for (const [c, v] of p) {
+          if ([10, 20, 11, 21, 12, 22, 13, 23].includes(c)) coords[c] = parseFloat(v) || 0;
+        }
+        if (coords[10] !== undefined && coords[11] !== undefined && coords[12] !== undefined) {
+          const pts = [
+            applyTransform(coords[10], coords[20] || 0, xf),
+            applyTransform(coords[11], coords[21] || 0, xf),
+            applyTransform(coords[12], coords[22] || 0, xf),
+          ];
+          if (coords[13] !== undefined) {
+            const p4 = applyTransform(coords[13], coords[23] || 0, xf);
+            if (t === "SOLID") pts.splice(2, 0, p4);
+            else pts.push(p4);
+          }
+          pts.push(pts[0]);
+          push({ type: "polyline", pts, closed: true, fill: true, bbox: bboxFromPts(pts) });
+        }
+      } else if (t === "TEXT") {
+        let x = 0, y = 0, ax = null, ay = null, h = 2.5, rot = 0, txt = "", halign = 0, valign = 0;
+        for (const [c, v] of p) {
+          if (c === 10) x = parseFloat(v) || 0;
+          else if (c === 20) y = parseFloat(v) || 0;
+          else if (c === 11) ax = parseFloat(v) || 0;
+          else if (c === 21) ay = parseFloat(v) || 0;
+          else if (c === 40) h = parseFloat(v) || 2.5;
+          else if (c === 50) rot = parseFloat(v) || 0;
+          else if (c === 1) txt = v;
+          else if (c === 72) halign = parseInt(v, 10) || 0;
+          else if (c === 73) valign = parseInt(v, 10) || 0;
+        }
+        const cleaned = normalizeCadText(txt);
+        if (!cleaned) return;
+        const useAlign = (halign !== 0 || valign !== 0) && ax !== null && ay !== null;
+        const [tx, ty] = applyTransform(useAlign ? ax : x, useAlign ? ay : y, xf);
+        const hh = Math.max(h * (xf ? Math.abs(xf.sy) : 1), 0.5);
+        const totalRot = rot + (xf ? xf.rot : 0);
+        const wEst = Math.max(hh * 0.65 * cleaned.length, hh);
+        push({
+          type: "text",
+          role: role === "dim" ? "dim_text" : "note",
+          x: +tx.toFixed(3),
+          y: +ty.toFixed(3),
+          text: cleaned,
+          height: +hh.toFixed(3),
+          rotation: +totalRot.toFixed(2),
+          bbox: [tx, ty, tx + wEst, ty + hh],
+        });
+      } else if (t === "MTEXT") {
+        let x = 0, y = 0, h = null, rot = 0, rawTxt = "", inEmbedded = false;
+        for (const [c, v] of p) {
+          if (c === 101) { inEmbedded = true; continue; }
+          if (inEmbedded) continue;
+          if (c === 10) x = parseFloat(v) || 0;
+          else if (c === 20) y = parseFloat(v) || 0;
+          else if (c === 40 && h === null) h = parseFloat(v) || 2.5;
+          else if (c === 50) rot = parseFloat(v) || 0;
+          else if (c === 3 || c === 1) rawTxt += v;
+        }
+        if (h === null) h = 2.5;
+        const cleaned = cleanMtext(rawTxt);
+        if (!cleaned) return;
+        const [tx, ty] = applyTransform(x, y, xf);
+        const hh = Math.max(h * (xf ? Math.abs(xf.sy) : 1), 0.5);
+        const totalRot = rot + (xf ? xf.rot : 0);
+        const lns = cleaned.split("\n");
+        const maxLen = Math.max(...lns.map((l) => l.length), 1);
+        const wEst = Math.max(hh * 0.65 * maxLen, hh);
+        const hEst = hh * 1.3 * lns.length;
+        push({
+          type: "text",
+          role: role === "dim" ? "dim_text" : "note",
+          x: +tx.toFixed(3),
+          y: +ty.toFixed(3),
+          text: cleaned,
+          height: +hh.toFixed(3),
+          rotation: +totalRot.toFixed(2),
+          bbox: [tx, ty - hEst, tx + wEst, ty + hh],
+        });
+      } else if (t === "DIMENSION") {
+        let bname = "";
+        for (const [c, v] of p) if (c === 2) bname = v;
+        const blk = blocks.get(bname);
+        if (blk) {
+          const hint = `DIMENSION#${handle || nextId}`;
+          for (const sub of blk.rawEntities) {
+            emitRaw(sub, xf, layer, color, hint, "dim", depth + 1);
+          }
+        }
+      } else if (t === "INSERT") {
+        let bname = "", ix = 0, iy = 0, sx = 1, sy = 1, rot = 0;
+        for (const [c, v] of p) {
+          if (c === 2) bname = v;
+          else if (c === 10) ix = parseFloat(v) || 0;
+          else if (c === 20) iy = parseFloat(v) || 0;
+          else if (c === 41) sx = parseFloat(v) || 1;
+          else if (c === 42) sy = parseFloat(v) || 1;
+          else if (c === 50) rot = parseFloat(v) || 0;
+        }
+        const blk = blocks.get(bname);
+        if (blk) {
+          const rad = (rot * Math.PI) / 180;
+          const localXf = {
+            tx: ix - blk.baseX * sx,
+            ty: iy - blk.baseY * sy,
+            sx, sy, rot,
+            cos: Math.cos(rad),
+            sin: Math.sin(rad),
+          };
+          const mergedXf = combineTransform(xf, localXf);
+          for (const sub of blk.rawEntities) {
+            emitRaw(sub, mergedXf, layer, color, blockHint, role, depth + 1);
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < mspRaw.length; i++) {
+      emitRaw(mspRaw[i], null, null, null, null, "geometry", 0);
+    }
+
+    return finalizeParsedDocument(filename, entities, header.insunits, header.version);
+  }
+
+  // =========================================================================
+  // 2. Direct Binary DWG Parser in Browser via @mlightcad/libredwg-web (WASM)
+  // =========================================================================
+  let libreDwgPromise = null;
+
+  async function getLibreDwg() {
+    if (libreDwgPromise) return libreDwgPromise;
+    libreDwgPromise = (async () => {
+      const cdnBase = "https://cdn.jsdelivr.net/npm/@mlightcad/libredwg-web@0.6.4";
+      const mod = await import(`${cdnBase}/dist/libredwg-web.js`);
+      const LibreDwg = mod.LibreDwg || mod.default?.LibreDwg;
+      const Dwg_File_Type = mod.Dwg_File_Type || { DWG: 0, DXF: 1 };
+      const instance = await LibreDwg.create(`${cdnBase}/wasm/`);
+      return { instance, Dwg_File_Type };
+    })();
+    return libreDwgPromise;
+  }
+
+  async function parseDwgInBrowser(arrayBuffer, filename) {
+    const { instance, Dwg_File_Type } = await getLibreDwg();
+    const dataPtr = instance.dwg_read_data(new Uint8Array(arrayBuffer), Dwg_File_Type.DWG);
+    if (!dataPtr) {
+      throw new Error("브라우저 DWG 엔진이 이 버전을 읽지 못했습니다. 로컬 실행(start.bat + ODA) 또는 DXF 변환 후 불러와 주세요.");
+    }
+    const db = instance.convert(dataPtr);
+    try {
+      instance.dwg_free(dataPtr);
+    } catch (_) {}
+
+    // Index block definitions for INSERT & DIMENSION expansion
+    const blockMap = new Map();
+    const blockRecords = db?.tables?.BLOCK_RECORD?.entries || [];
+    for (const br of blockRecords) {
+      if (br?.name && Array.isArray(br.entities)) {
+        blockMap.set(br.name, br);
+      }
+    }
+
+    const layerColors = new Map();
+    const layerEntries = db?.tables?.LAYER?.entries || [];
+    for (const ly of layerEntries) {
+      if (ly?.name) {
+        layerColors.set(ly.name, {
+          color: aciToHex(Math.abs(ly.colorIndex ?? ly.color ?? 7)),
+          off: Boolean(ly.off || ly.frozen || (ly.colorIndex !== undefined && ly.colorIndex < 0)),
+        });
+      }
+    }
+
+    const entities = [];
+    let nextId = 1;
+
+    function emitDwgEntity(ent, xf, inhLayer, inhColor, blockHint, role, depth) {
+      if (!ent || depth > 8) return;
+      let layer = ent.layer || "0";
+      if (layer === "0" && inhLayer) layer = inhLayer;
+      const lm = layerColors.get(layer);
+      if (lm?.off) return;
+
+      const color = ent.colorIndex && ent.colorIndex !== 256
+        ? aciToHex(ent.colorIndex)
+        : (lm?.color || inhColor || "#e2e8f0");
+      const dashed = /DASH|HIDDEN|CENTER|PHANTOM|DOT/i.test(ent.lineType || "");
+
+      function push(item) {
+        if (!item.bbox) return;
+        const [x0, y0, x1, y1] = item.bbox;
+        if (![x0, y0, x1, y1].every(Number.isFinite)) return;
+        item.id = nextId++;
+        item.layer = layer;
+        item.color = color;
+        item.dashed = dashed;
+        item.role = item.role || role;
+        item.cx = +((x0 + x1) * 0.5).toFixed(3);
+        item.cy = +((y0 + y1) * 0.5).toFixed(3);
+        item.bbox = [+x0.toFixed(3), +y0.toFixed(3), +x1.toFixed(3), +y1.toFixed(3)];
+        if (blockHint) item.block = blockHint;
+        entities.push(item);
+      }
+
+      const t = (ent.type || "").toUpperCase();
+      if (t === "LINE" && ent.startPoint && ent.endPoint) {
+        const pts = [
+          applyTransform(ent.startPoint.x, ent.startPoint.y, xf),
+          applyTransform(ent.endPoint.x, ent.endPoint.y, xf),
+        ];
+        push({ type: "polyline", pts, closed: false, bbox: bboxFromPts(pts) });
+      } else if ((t === "LWPOLYLINE" || t === "POLYLINE" || t === "POLYLINE2D") && Array.isArray(ent.vertices)) {
+        const verts = ent.vertices;
+        if (verts.length < 2) return;
+        const closed = Boolean(ent.flag & 1 || ent.closed);
+        const pts = [];
+        const segCount = closed ? verts.length : verts.length - 1;
+        for (let i = 0; i < segCount; i++) {
+          const v1 = verts[i], v2 = verts[(i + 1) % verts.length];
+          const a = applyTransform(v1.x, v1.y, xf);
+          const b = applyTransform(v2.x, v2.y, xf);
+          if (Math.abs(v1.bulge || 0) > 1e-5) {
+            const arcP = bulgeArcPoints(a, b, v1.bulge);
+            for (let k = i === 0 ? 0 : 1; k < arcP.length; k++) pts.push(arcP[k]);
+          } else {
+            if (i === 0) pts.push(a);
+            pts.push(b);
+          }
+        }
+        push({ type: "polyline", pts, closed, bbox: bboxFromPts(pts) });
+      } else if (t === "CIRCLE" && ent.center && ent.radius > 1e-5) {
+        const rr = ent.radius * (xf ? Math.abs(xf.sx) : 1);
+        const [tx, ty] = applyTransform(ent.center.x, ent.center.y, xf);
+        push({ type: "circle", x: +tx.toFixed(3), y: +ty.toFixed(3), r: +rr.toFixed(3), bbox: [tx - rr, ty - rr, tx + rr, ty + rr] });
+      } else if (t === "ARC" && ent.center && ent.radius > 1e-5) {
+        const sa = ((ent.startAngle || 0) * 180) / Math.PI;
+        const ea = ((ent.endAngle || Math.PI * 2) * 180) / Math.PI;
+        const pts = arcPoints(ent.center.x, ent.center.y, ent.radius, sa, ea, 24).map((pt) => applyTransform(pt[0], pt[1], xf));
+        push({ type: "polyline", pts, closed: false, bbox: bboxFromPts(pts) });
+      } else if (t === "SPLINE" && Array.isArray(ent.controlPoints)) {
+        const src = Array.isArray(ent.fitPoints) && ent.fitPoints.length >= 2 ? ent.fitPoints : ent.controlPoints;
+        const pts = src.map((pt) => applyTransform(pt.x, pt.y, xf));
+        if (pts.length >= 2) push({ type: "polyline", pts, closed: false, bbox: bboxFromPts(pts) });
+      } else if (t === "LEADER" && Array.isArray(ent.vertices)) {
+        const pts = ent.vertices.map((pt) => applyTransform(pt.x, pt.y, xf));
+        if (pts.length >= 2) push({ type: "polyline", role: "dim", pts, closed: false, bbox: bboxFromPts(pts) });
+      } else if (t === "TEXT" || t === "MTEXT") {
+        const raw = ent.text || "";
+        const cleaned = t === "MTEXT" ? cleanMtext(raw) : normalizeCadText(raw);
+        if (!cleaned) return;
+        const pt = ent.insertionPoint || ent.startPoint || ent.position || { x: 0, y: 0 };
+        const [tx, ty] = applyTransform(pt.x || 0, pt.y || 0, xf);
+        const hh = Math.max((ent.textHeight || ent.height || 2.5) * (xf ? Math.abs(xf.sy) : 1), 0.5);
+        const rotDeg = ((ent.rotation || 0) * 180) / Math.PI + (xf ? xf.rot : 0);
+        const lns = cleaned.split("\n");
+        const maxLen = Math.max(...lns.map((l) => l.length), 1);
+        const wEst = Math.max(hh * 0.65 * maxLen, hh);
+        const hEst = hh * 1.3 * lns.length;
+        push({
+          type: "text",
+          role: role === "dim" ? "dim_text" : "note",
+          x: +tx.toFixed(3),
+          y: +ty.toFixed(3),
+          text: cleaned,
+          height: +hh.toFixed(3),
+          rotation: +rotDeg.toFixed(2),
+          bbox: [tx, ty - (t === "MTEXT" ? hEst : 0), tx + wEst, ty + hh],
+        });
+      } else if (t === "DIMENSION" || t.startsWith("DIMENSION")) {
+        const blk = blockMap.get(ent.name);
+        if (blk?.entities) {
+          const hint = `DIMENSION#${ent.handle || nextId}`;
+          for (const sub of blk.entities) {
+            emitDwgEntity(sub, xf, layer, color, hint, "dim", depth + 1);
+          }
+        }
+      } else if (t === "INSERT") {
+        const blk = blockMap.get(ent.name);
+        if (blk?.entities) {
+          const ip = ent.insertionPoint || { x: 0, y: 0 };
+          const sx = ent.xScale ?? 1, sy = ent.yScale ?? 1;
+          const rotRad = ent.rotation || 0;
+          const localXf = {
+            tx: ip.x || 0,
+            ty: ip.y || 0,
+            sx, sy,
+            rot: (rotRad * 180) / Math.PI,
+            cos: Math.cos(rotRad),
+            sin: Math.sin(rotRad),
+          };
+          const merged = combineTransform(xf, localXf);
+          for (const sub of blk.entities) {
+            emitDwgEntity(sub, merged, layer, color, blockHint, role, depth + 1);
+          }
+        }
+      }
+    }
+
+    const rawEnts = db?.entities || [];
+    for (let i = 0; i < rawEnts.length; i++) {
+      emitDwgEntity(rawEnts[i], null, null, null, null, "geometry", 0);
+    }
+
+    return finalizeParsedDocument(filename, entities, 4, db?.header?.version || "DWG");
+  }
+
+  // =========================================================================
+  // 3. Fast Sweep-and-Prune Island Builder & Auto-Clusterer in JS
+  // =========================================================================
+  function sweepAndPruneUnion(bboxes, tol, skipSet = null, initialPairs = null) {
+    const n = bboxes.length;
+    if (!n) return [];
+    const parent = new Int32Array(n);
+    for (let i = 0; i < n; i++) parent[i] = i;
+
+    function find(i) {
+      while (parent[i] !== i) {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+      }
+      return i;
+    }
+
+    if (initialPairs) {
+      for (let k = 0; k < initialPairs.length; k++) {
+        const ra = find(initialPairs[k][0]);
+        const rb = find(initialPairs[k][1]);
+        if (ra !== rb) parent[rb] = ra;
+      }
+    }
+
+    const indices = [];
+    for (let i = 0; i < n; i++) {
+      if (!skipSet || !skipSet.has(i)) indices.push(i);
+    }
+    indices.sort((a, b) => bboxes[a][0] - bboxes[b][0]);
+
+    const tolSq = tol * tol;
+    let active = [];
+
+    for (let k = 0; k < indices.length; k++) {
+      const i = indices[k];
+      const bi = bboxes[i];
+      const x0 = bi[0], y0 = bi[1], y1 = bi[3];
+      const xThresh = x0 - tol;
+      const yLo = y0 - tol;
+      const yHi = y1 + tol;
+      const nextActive = [];
+      const ri = find(i);
+
+      for (let m = 0; m < active.length; m++) {
+        const j = active[m];
+        const bj = bboxes[j];
+        if (bj[2] >= xThresh) {
+          nextActive.push(j);
+          const rj = find(j);
+          if (ri !== rj && bj[3] >= yLo && bj[1] <= yHi) {
+            const dx = x0 > bj[2] ? x0 - bj[2] : 0;
+            const dy = y0 > bj[3] ? y0 - bj[3] : (bj[1] > y1 ? bj[1] - y1 : 0);
+            if (dx * dx + dy * dy <= tolSq) parent[rj] = ri;
+          }
+        }
+      }
+      nextActive.push(i);
+      active = nextActive;
+    }
+
+    const groups = new Map();
+    for (let i = 0; i < n; i++) {
+      const r = find(i);
+      let arr = groups.get(r);
+      if (!arr) { arr = []; groups.set(r, arr); }
+      arr.push(i);
+    }
+    return [...groups.values()];
+  }
+
+  function buildBaseIslandsJS(entities, baseTol = 12) {
+    if (!entities.length) return [];
+    const spans = entities.map((e) => Math.max(e.bbox[2] - e.bbox[0], e.bbox[3] - e.bbox[1])).sort((a, b) => a - b);
+    const medianSpan = spans[Math.floor(spans.length / 2)] || 50;
+
+    const blockFirst = new Map();
+    const initialPairs = [];
+    const skipGiant = new Set();
+    const bboxes = new Array(entities.length);
+
+    for (let i = 0; i < entities.length; i++) {
+      const e = entities[i];
+      const b = e.bbox;
+      bboxes[i] = b;
+      const w = b[2] - b[0], h = b[3] - b[1];
+      if (e.type === "polyline") {
+        const len = e.pts ? e.pts.length : 0;
+        if (len <= 6 && w > Math.max(2600, medianSpan * 40) && h > Math.max(1200, medianSpan * 20)) {
+          skipGiant.add(i);
+          continue;
+        }
+        if (len <= 2 && (w > 3500 || h > 2400)) {
+          skipGiant.add(i);
+          continue;
+        }
+      }
+      if (e.block) {
+        if (blockFirst.has(e.block)) initialPairs.push([blockFirst.get(e.block), i]);
+        else blockFirst.set(e.block, i);
+      }
+    }
+
+    const rawGroups = sweepAndPruneUnion(bboxes, Math.max(baseTol, 1), skipGiant, initialPairs);
+    return rawGroups.map((idxList, iid) => {
+      let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+      const ids = [];
+      for (let k = 0; k < idxList.length; k++) {
+        const idx = idxList[k];
+        ids.push(entities[idx].id);
+        const b = bboxes[idx];
+        if (b[0] < minx) minx = b[0];
+        if (b[1] < miny) miny = b[1];
+        if (b[2] > maxx) maxx = b[2];
+        if (b[3] > maxy) maxy = b[3];
+      }
+      return {
+        iid,
+        ids,
+        bbox: [+minx.toFixed(2), +miny.toFixed(2), +maxx.toFixed(2), +maxy.toFixed(2)],
+        giant: idxList.length === 1 && skipGiant.has(idxList[0]),
+      };
+    });
+  }
+
+  function autoDetectGroupsJS(islands, entitiesById, visibleLayers, tolerance = 80) {
+    const filtered = [];
+    for (let i = 0; i < islands.length; i++) {
+      const isl = islands[i];
+      if (isl.giant) continue;
+      const visIds = isl.ids.filter((id) => {
+        const e = entitiesById.get(id);
+        return e && visibleLayers.has(e.layer);
+      });
+      if (visIds.length) filtered.push({ ids: visIds, bbox: isl.bbox });
+    }
+    const mergedIdx = sweepAndPruneUnion(filtered.map((x) => x.bbox), Math.max(tolerance, 1));
+    const groups = [];
+    for (const grp of mergedIdx) {
+      const allIds = [];
+      for (const idx of grp) allIds.push(...filtered[idx].ids);
+      if (allIds.length >= 2) groups.push(allIds);
+    }
+    groups.sort((a, b) => b.length - a.length);
+    return groups;
+  }
+
+  function finalizeParsedDocument(filename, entities, insunits = 4, version = "DXF") {
+    const unitMap = { 0: "mm(가정)", 1: "inch", 2: "ft", 4: "mm", 5: "cm", 6: "m" };
+    let bounds = [0, 0, 100, 100];
+    if (entities.length) {
+      let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+      for (let i = 0; i < entities.length; i++) {
+        const b = entities[i].bbox;
+        if (b[0] < minx) minx = b[0];
+        if (b[1] < miny) miny = b[1];
+        if (b[2] > maxx) maxx = b[2];
+        if (b[3] > maxy) maxy = b[3];
+      }
+      bounds = [minx, miny, maxx, maxy];
+    }
+
+    const layerMap = new Map();
+    for (let i = 0; i < entities.length; i++) {
+      const e = entities[i];
+      let l = layerMap.get(e.layer);
+      if (!l) {
+        l = { name: e.layer, color: e.color, count: 0, visible: true };
+        layerMap.set(e.layer, l);
+      }
+      l.count++;
+    }
+
+    const stem = filename.replace(/\.[^/.]+$/, "");
+    const islands = buildBaseIslandsJS(entities, 12);
+
+    return {
+      filename,
+      stem,
+      units: unitMap[insunits] || "mm",
+      entityCount: entities.length,
+      bounds,
+      layers: [...layerMap.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)),
+      entities,
+      islands,
+      dxfVersion: version,
+    };
+  }
+
+  // =========================================================================
+  // 4. Built-in Sample Messy Sheet-Metal + Mechanical Drawing Generator
+  // =========================================================================
+  function createSampleDocumentInBrowser() {
+    const ents = [];
+    let id = 1;
+    function addPoly(pts, layer, color, role = "geometry", dashed = false, closed = false) {
+      const b = bboxFromPts(pts);
+      ents.push({ id: id++, type: "polyline", layer, color, role, dashed, closed, pts, bbox: b, cx: (b[0] + b[2]) / 2, cy: (b[1] + b[3]) / 2 });
+    }
+    function addCircle(x, y, r, layer, color, role = "geometry", dashed = false) {
+      ents.push({ id: id++, type: "circle", layer, color, role, dashed, x, y, r, bbox: [x - r, y - r, x + r, y + r], cx: x, cy: y });
+    }
+    function addText(x, y, text, height, layer, color, role = "note") {
+      const lns = text.split("\n");
+      const w = Math.max(...lns.map((l) => l.length)) * height * 0.65;
+      const h = lns.length * height * 1.3;
+      ents.push({ id: id++, type: "text", layer, color, role, x, y, text, height, rotation: 0, bbox: [x, y - h, x + w, y + height], cx: x + w / 2, cy: y });
+    }
+
+    // 1) Sheet-metal bracket (A4 가로) + slightly detached side view (합치기 테스트)
+    addPoly([[0, 0], [180, 0], [180, 110], [0, 110], [0, 0]], "FORM", "#f8fafc", "geometry", false, true);
+    addPoly([[25, 22], [115, 22], [115, 86], [25, 86], [25, 22]], "FORM", "#f8fafc", "geometry", false, true);
+    addCircle(148, 55, 18, "FORM", "#f8fafc");
+    [[14, 14], [166, 14], [14, 96], [166, 96]].forEach(([bx, by]) => addCircle(bx, by, 4.5, "FORM", "#f8fafc"));
+    addPoly([[0, -16], [180, -16]], "DIM", "#00ff00", "dim");
+    addText(78, -12, "180", 6, "DIM", "#00ff00", "dim_text");
+    addText(10, -34, "버블헤드2 VS\nSETUP PANEL BKT\nMBH20MEP022\nGI 1.2T X 1EA\n백색도장", 5.5, "TEXT", "#ffff00", "note");
+    addText(125, 92, "4-M4 버링탭", 5.5, "TEXT", "#ffff00", "note");
+    addText(125, 22, "도장마스킹", 5.5, "TEXT", "#ffff00", "note");
+    // Detached side projection (42mm away -> Merge test!)
+    addPoly([[222, 0], [244, 0], [244, 110], [222, 110], [222, 0]], "FORM", "#f8fafc", "geometry", false, true);
+    addPoly([[222, 35], [244, 35]], "FORM", "#38bdf8", "geometry", true);
+    addText(214, -14, "측면도 (합치기 테스트)", 5, "TEXT", "#ffff00", "note");
+
+    // 2) Two different close shapes + stray scrap lines (떨구기 / 분리 테스트)
+    const px = 460;
+    addPoly([[px, 0], [px + 160, 0], [px + 160, 120], [px, 120], [px, 0]], "FORM", "#f8fafc", "geometry", false, true);
+    addCircle(px + 80, 60, 34, "FORM", "#f8fafc");
+    addCircle(px + 80, 60, 14, "FORM", "#f8fafc");
+    addText(px + 10, -24, "버블헤드2 VS\nAC INPUT BKT\nMBH20MEP024\nCR 1.2T X 2EA\n흑색도장", 5.5, "TEXT", "#ffff00", "note");
+    addText(px + 10, 128, "2-M4 스탠드볼트 길이=10mm", 5.5, "TEXT", "#ffff00", "note");
+    // Stray scrap lines (only 9mm away!)
+    addPoly([[px + 169, 10], [px + 196, 100]], "SCRAP", "#94a3b8");
+    addPoly([[px + 170, 95], [px + 198, 20]], "SCRAP", "#94a3b8");
+    addText(px + 166, 106, "삭제할 잡선", 4.5, "SCRAP", "#94a3b8", "note");
+    // Adjacent different part
+    const qx = px + 215;
+    addCircle(qx + 48, 52, 44, "FORM", "#f8fafc");
+    addCircle(qx + 48, 52, 20, "FORM", "#f8fafc");
+    addText(qx + 6, -16, "커플링 (다른형상 분리)", 5.5, "TEXT", "#ffff00", "note");
+
+    // 3) Large A3 sheet-metal cover (1400 x 720)
+    const mx = 0, my = -1050;
+    addPoly([[mx, my], [mx + 1400, my], [mx + 1400, my + 720], [mx, my + 720], [mx, my]], "FORM", "#f8fafc", "geometry", false, true);
+    addPoly([[mx + 45, my + 45], [mx + 1355, my + 45], [mx + 1355, my + 675], [mx + 45, my + 675], [mx + 45, my + 45]], "FORM", "#f8fafc", "geometry", true, true);
+    addPoly([[mx + 320, my + 160], [mx + 1080, my + 160], [mx + 1080, my + 560], [mx + 320, my + 560], [mx + 320, my + 160]], "FORM", "#f8fafc", "geometry", false, true);
+    for (let i = 0; i < 6; i++) addCircle(mx + 140 + i * 220, my + 90, 14, "FORM", "#f8fafc");
+    addPoly([[mx, my - 65], [mx + 1400, my - 65]], "DIM", "#00ff00", "dim");
+    addText(mx + 640, my - 52, "1400", 34, "DIM", "#00ff00", "dim_text");
+    addText(mx + 100, my - 135, "버블헤드2 VS\nFRONT TABLE LED COVER\nMBH20MEP050\nCR 1.2T X 1EA\n청색도장", 28, "TEXT", "#ffff00", "note");
+    addText(mx + 920, my + 600, "코너 용접", 30, "TEXT", "#ffff00", "note");
+
+    return finalizeParsedDocument("샘플_판금_복합도면.dxf (샘플)", ents, 4, "SAMPLE");
+  }
+
+  // =========================================================================
+  // 5. 100% Vector SVG Multi-Page Print & Save-as-PDF Generator (No Server!)
+  // =========================================================================
+  function escXml(s) {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function mapPrintColor(hex, colorMode, role) {
+    if (colorMode === "clarity") {
+      if (role === "dim") return "#1d4ed8";
+      if (role === "dim_text") return "#0f172a";
+      if (role === "note") return "#991b1b";
+      return "#000000";
+    }
+    if (colorMode === "mono") return role === "dim" ? "#475569" : "#000000";
+    if (colorMode === "original") return /^#(ffffff|f8fafc|e2e8f0|f1f5f9)$/i.test(hex) ? "#000000" : hex;
+    // darkened
+    const h = (hex || "#000000").replace("#", "");
+    if (h.length === 6) {
+      const r = parseInt(h.slice(0, 2), 16), g = parseInt(h.slice(2, 4), 16), b = parseInt(h.slice(4, 6), 16);
+      if (0.299 * r + 0.587 * g + 0.114 * b > 165) {
+        if (Math.max(r, g, b) - Math.min(r, g, b) < 28) return "#000000";
+        return `rgb(${Math.round(r * 0.48)},${Math.round(g * 0.48)},${Math.round(b * 0.48)})`;
+      }
+    }
+    return hex || "#000000";
+  }
+
+  function getLayoutMetrics(paper = "A4", orientation = "landscape") {
+    const [shortSide, longSide] = PAPER_MM[paper] || PAPER_MM.A4;
+    const pw = orientation === "portrait" ? shortSide : longSide;
+    const ph = orientation === "portrait" ? longSide : shortSide;
+    const margin = 6;
+    const leftMargin = paper === "A3" ? 9 : 7.5;
+    const innerX = leftMargin;
+    const innerY = margin;
+    const innerW = pw - leftMargin - margin;
+    const innerH = ph - 2 * margin;
+    const tbW = paper === "A3" ? Math.min(220, innerW * 0.62) : Math.min(168, innerW * 0.64);
+    const tbH = paper === "A3" ? 30 : 26;
+    const notesW = Math.max(innerW - tbW, 40);
+    const pad = 4;
+    return {
+      paperW: pw, paperH: ph, margin, leftMargin,
+      innerX, innerY, innerW, innerH, tbW, tbH, notesW,
+      drawX: innerX + pad, drawY: innerY + tbH + pad,
+      drawW: innerW - 2 * pad, drawH: innerH - tbH - 2 * pad,
+    };
+  }
+
+  function renderSheetsToVectorPrintHtml(entitiesById, sheets, opts = {}) {
+    const colorMode = opts.colorMode || "clarity";
+    const showZones = opts.showZones !== false;
+    const textScale = Math.max(0.7, Math.min(Number(opts.textScale) || 1.25, 2.2));
+    const lineBoost = Math.max(0.7, Math.min(Number(opts.lineBoost) || 1.05, 1.8));
+    const total = sheets.length;
+
+    // Set default @page size from first sheet so browser print picks exact A3/A4 automatically
+    const first = sheets[0] || { paper: "A4", orientation: "landscape" };
+    const firstM = getLayoutMetrics(first.paper, first.orientation);
+
+    const svgPages = sheets.map((sheet, idx) => {
+      const sheetNum = idx + 1;
+      const paper = sheet.paper || "A4";
+      const orientation = sheet.orientation || "landscape";
+      const m = getLayoutMetrics(paper, orientation);
+      const isA3 = paper === "A3";
+      const pw = m.paperW, ph = m.paperH;
+
+      // SVG Y goes DOWN (0 at top -> ph at bottom), CAD Y goes UP!
+      const sy = (cadMmY) => ph - cadMmY;
+
+      const ents = (sheet.entityIds || []).map((id) => entitiesById.get(id)).filter(Boolean);
+      const scale = Math.max(Number(sheet.scale) || 1, 1e-6);
+      let cx = 0, cy = 0;
+      if (ents.length) {
+        let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+        for (const e of ents) {
+          if (e.bbox[0] < minx) minx = e.bbox[0];
+          if (e.bbox[1] < miny) miny = e.bbox[1];
+          if (e.bbox[2] > maxx) maxx = e.bbox[2];
+          if (e.bbox[3] > maxy) maxy = e.bbox[3];
+        }
+        cx = (minx + maxx) * 0.5;
+        cy = (miny + maxy) * 0.5;
+      }
+
+      const targetCx = m.drawX + m.drawW * 0.5 + (Number(sheet.offsetX) || 0);
+      const targetCy = m.drawY + m.drawH * 0.5 + (Number(sheet.offsetY) || 0);
+      const toSvg = (wx, wy) => [
+        +(targetCx + (wx - cx) / scale).toFixed(2),
+        +(ph - (targetCy + (wy - cy) / scale)).toFixed(2),
+      ];
+
+      // Build batched SVG path strings by role/color for ultra-fast crisp vector output
+      const dimPaths = new Map();
+      const dashPaths = new Map();
+      const geomPaths = new Map();
+      const textEls = [];
+
+      function appendPath(map, col, d) {
+        const prev = map.get(col) || "";
+        map.set(col, prev + d);
+      }
+
+      for (const e of ents) {
+        const role = e.role || "geometry";
+        const col = mapPrintColor(e.color || "#000000", colorMode, role);
+        const targetMap = e.dashed ? dashPaths : (role === "dim" ? dimPaths : geomPaths);
+
+        if (e.type === "polyline" && e.pts && e.pts.length >= 2) {
+          const [x0, y0] = toSvg(e.pts[0][0], e.pts[0][1]);
+          let d = `M${x0} ${y0}`;
+          for (let k = 1; k < e.pts.length; k++) {
+            const [xk, yk] = toSvg(e.pts[k][0], e.pts[k][1]);
+            d += `L${xk} ${yk}`;
+          }
+          if (e.closed) d += "Z";
+          appendPath(targetMap, col, d);
+        } else if (e.type === "circle") {
+          const mr = +(e.r / scale).toFixed(2);
+          if (mr > 0.04) {
+            const [xc, yc] = toSvg(e.x, e.y);
+            const d = `M${(xc - mr).toFixed(2)} ${yc}a${mr} ${mr} 0 1 0 ${(mr * 2).toFixed(2)} 0a${mr} ${mr} 0 1 0 ${(-mr * 2).toFixed(2)} 0`;
+            appendPath(targetMap, col, d);
+          }
+        } else if (e.type === "text") {
+          const rawT = normalizeCadText(e.text || "");
+          if (!rawT) continue;
+          const [xt, yt] = toSvg(e.x, e.y);
+          const hMm = (e.height / scale) * textScale;
+          const minMm = role === "note"
+            ? (isA3 ? 2.5 : 2.15) * Math.min(textScale, 1.35)
+            : (isA3 ? 2.05 : 1.8) * Math.min(textScale, 1.3);
+          const fontMm = Math.min(Math.max(hMm * 0.95, minMm), 8.5);
+          const fw = (role === "note" || colorMode === "clarity") ? "700" : "500";
+          const rotAttr = e.rotation ? ` transform="rotate(${(-e.rotation).toFixed(1)} ${xt} ${yt})"` : "";
+          const lns = rawT.split("\n");
+          lns.forEach((ln, li) => {
+            const ly = +(yt + li * fontMm * 1.24).toFixed(2);
+            textEls.push(
+              `<text x="${xt}" y="${ly}" font-size="${fontMm.toFixed(2)}" font-weight="${fw}" fill="${col}" stroke="#ffffff" stroke-width="${(fontMm * 0.34).toFixed(2)}" paint-order="stroke fill" stroke-linejoin="round"${rotAttr}>${escXml(ln)}</text>`
+            );
+          });
+        }
+      }
+
+      // Stroke widths in mm (1pt ≈ 0.353mm)
+      const swDim = (0.16 * lineBoost).toFixed(3);
+      const swDash = (0.17 * lineBoost).toFixed(3);
+      const swGeom = (0.34 * lineBoost).toFixed(3);
+
+      let svgContent = `<defs><clipPath id="clip-${sheetNum}"><rect x="${m.innerX + 0.8}" y="${sy(m.innerY + m.innerH) + 0.8}" width="${m.innerW - 1.6}" height="${m.innerH - 1.6}"/></clipPath></defs>`;
+      svgContent += `<rect x="0" y="0" width="${pw}" height="${ph}" fill="#ffffff"/>`;
+
+      // Geometry + dim + text inside clip path
+      svgContent += `<g clip-path="url(#clip-${sheetNum})" fill="none" stroke-linecap="round" stroke-linejoin="round">`;
+      for (const [col, d] of dimPaths) svgContent += `<path d="${d}" stroke="${col}" stroke-width="${swDim}"/>`;
+      for (const [col, d] of dashPaths) svgContent += `<path d="${d}" stroke="${col}" stroke-width="${swDash}" stroke-dasharray="1.8 0.9"/>`;
+      for (const [col, d] of geomPaths) svgContent += `<path d="${d}" stroke="${col}" stroke-width="${swGeom}"/>`;
+      svgContent += textEls.join("");
+      svgContent += `</g>`;
+
+      // Borders & Zones
+      const ix = m.innerX, iyTop = sy(m.innerY + m.innerH), iw = m.innerW, ih = m.innerH;
+      svgContent += `<rect x="${ix}" y="${iyTop}" width="${iw}" height="${ih}" fill="none" stroke="#000000" stroke-width="0.48"/>`;
+      svgContent += `<rect x="${ix - 2.2}" y="${iyTop - 2.2}" width="${iw + 4.4}" height="${ih + 4.4}" fill="none" stroke="#64748b" stroke-width="0.16"/>`;
+
+      if (showZones) {
+        const cols = iw > 320 ? 6 : 4;
+        const rows = ih > 250 ? 4 : 3;
+        for (let c = 1; c < cols; c++) {
+          const x = ix + (iw * c) / cols;
+          svgContent += `<line x1="${x}" y1="${iyTop - 2.2}" x2="${x}" y2="${iyTop}" stroke="#64748b" stroke-width="0.16"/>`;
+          svgContent += `<line x1="${x}" y1="${iyTop + ih}" x2="${x}" y2="${iyTop + ih + 2.2}" stroke="#64748b" stroke-width="0.16"/>`;
+        }
+        for (let c = 0; c < cols; c++) {
+          const xc = ix + (iw * (c + 0.5)) / cols;
+          svgContent += `<text x="${xc}" y="${iyTop - 0.65}" font-size="1.75" fill="#475569" text-anchor="middle">${c + 1}</text>`;
+        }
+        for (let r = 1; r < rows; r++) {
+          const y = iyTop + (ih * r) / rows;
+          svgContent += `<line x1="${ix - 2.2}" y1="${y}" x2="${ix}" y2="${y}" stroke="#64748b" stroke-width="0.16"/>`;
+          svgContent += `<line x1="${ix + iw}" y1="${y}" x2="${ix + iw + 2.2}" y2="${y}" stroke="#64748b" stroke-width="0.16"/>`;
+        }
+        for (let r = 0; r < rows; r++) {
+          const yc = iyTop + (ih * (r + 0.5)) / rows + 0.6;
+          svgContent += `<text x="${ix - 1.1}" y="${yc}" font-size="1.75" fill="#475569" text-anchor="middle">${String.fromCharCode(65 + r)}</text>`;
+        }
+      }
+
+      // Bottom-Left Notes Box + Bottom-Right 3-Row Sheet-Metal Title Block
+      const tbYTop = sy(m.innerY + m.tbH);
+      const th = m.tbH;
+      const tw = m.tbW;
+      const tx = ix + iw - tw;
+      const nw = Math.max(tx - ix, 0);
+
+      if (nw >= 35) {
+        const hdrH = isA3 ? 5.4 : 4.8;
+        svgContent += `<rect x="${ix}" y="${tbYTop}" width="${nw}" height="${th}" fill="#ffffff" stroke="#000000" stroke-width="0.42"/>`;
+        svgContent += `<rect x="${ix}" y="${tbYTop}" width="${nw}" height="${hdrH}" fill="#f1f5f9" stroke="#000000" stroke-width="0.26"/>`;
+        svgContent += `<text x="${ix + 2}" y="${tbYTop + hdrH * 0.68}" font-size="${isA3 ? 2.2 : 1.95}" font-weight="700" fill="#0f172a">주석 / 가공 특기사항 (NOTES)</text>`;
+
+        const rawNotes = (sheet.notes || "").trim();
+        const noteLines = rawNotes
+          ? rawNotes.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+          : ["• 일반공차: ±0.2mm / 절곡각도: ±1°", "• 가공 후 버(Burr) 및 날카로운 모서리 제거"];
+        const nFs = noteLines.length <= 4 ? (isA3 ? 2.35 : 2.0) : (isA3 ? 1.95 : 1.7);
+        const step = Math.min((th - hdrH - 2) / Math.max(noteLines.length, 1), isA3 ? 4.4 : 3.8);
+        noteLines.slice(0, 7).forEach((ln, li) => {
+          const ny = tbYTop + hdrH + 1.8 + li * step + nFs * 0.8;
+          const isWarn = /마스킹|용접/.test(ln);
+          const isBold = /마스킹|용접|스탠드|버링/.test(ln);
+          svgContent += `<text x="${ix + 2.2}" y="${ny.toFixed(2)}" font-size="${nFs}" font-weight="${isBold ? 700 : 400}" fill="${isWarn ? "#991b1b" : "#0f172a"}">${escXml(ln.slice(0, 68))}</text>`;
+        });
+      }
+
+      // 3-Row Sheet-Metal Title Block
+      svgContent += `<rect x="${tx}" y="${tbYTop}" width="${tw}" height="${th}" fill="#ffffff" stroke="#000000" stroke-width="0.45"/>`;
+      const y1 = tbYTop + th * 0.38;
+      const y2 = tbYTop + th * 0.69;
+      const yBot = tbYTop + th;
+      svgContent += `<line x1="${tx}" y1="${y1}" x2="${tx + tw}" y2="${y1}" stroke="#000000" stroke-width="0.28"/>`;
+      svgContent += `<line x1="${tx}" y1="${y2}" x2="${tx + tw}" y2="${y2}" stroke="#000000" stroke-width="0.26"/>`;
+
+      const t1 = tx + tw * 0.24, t2 = tx + tw * 0.74, t3 = tx + tw * 0.826, t4 = tx + tw * 0.913;
+      const m1 = tx + tw * 0.24, m2 = tx + tw * 0.42, m3 = tx + tw * 0.64;
+      const b1 = tx + tw * 0.30, b2 = tx + tw * 0.50, b3 = tx + tw * 0.66, b4 = tx + tw * 0.88;
+      [t1, t2].forEach((x) => { svgContent += `<line x1="${x}" y1="${tbYTop}" x2="${x}" y2="${y1}" stroke="#000000" stroke-width="0.26"/>`; });
+      [t3, t4].forEach((x) => { svgContent += `<line x1="${x}" y1="${tbYTop}" x2="${x}" y2="${y1}" stroke="#000000" stroke-width="0.16"/>`; });
+      [m1, m2, m3].forEach((x) => { svgContent += `<line x1="${x}" y1="${y1}" x2="${x}" y2="${y2}" stroke="#000000" stroke-width="0.26"/>`; });
+      [b1, b2, b3, b4].forEach((x) => { svgContent += `<line x1="${x}" y1="${y2}" x2="${x}" y2="${yBot}" stroke="#000000" stroke-width="0.26"/>`; });
+
+      const lblFs = isA3 ? 1.7 : 1.5;
+      const valFs = isA3 ? 2.55 : 2.2;
+      const ttlFs = isA3 ? 3.05 : 2.6;
+
+      function cell(x0, yTopC, x1, yBotC, label, val, fs = valFs, bold = false, col = "#000000") {
+        const cxC = ((x0 + x1) * 0.5).toFixed(2);
+        const ly = (yTopC + lblFs + 0.6).toFixed(2);
+        const vy = (yTopC + (yBotC - yTopC) * 0.72).toFixed(2);
+        return (
+          `<text x="${(x0 + 1.1).toFixed(2)}" y="${ly}" font-size="${lblFs}" fill="#475569">${escXml(label)}</text>` +
+          `<text x="${cxC}" y="${vy}" font-size="${fs}" font-weight="${bold ? 700 : 400}" fill="${col}" text-anchor="middle">${escXml(val || "-")}</text>`
+        );
+      }
+
+      const orientKr = orientation === "landscape" ? "가로" : "세로";
+      svgContent += cell(tx, tbYTop, t1, y1, "프로젝트", (sheet.project || "프로젝트").slice(0, 16), valFs - 0.15, true);
+      svgContent += cell(t1, tbYTop, t2, y1, "도면명 / 품명 (TITLE)", (sheet.title || `도면 ${sheetNum}`).slice(0, 34), ttlFs, true);
+      svgContent += cell(t2, tbYTop, t3, y1, "작성", sheet.author || "-", valFs - 0.35);
+      svgContent += cell(t3, tbYTop, t4, y1, "검토", sheet.checker || "-", valFs - 0.35);
+      svgContent += cell(t4, tbYTop, tx + tw, y1, "승인", sheet.approver || "-", valFs - 0.35);
+
+      svgContent += cell(tx, y1, m1, y2, "재질 (MAT.)", sheet.material || "-", valFs, true, "#1d4ed8");
+      svgContent += cell(m1, y1, m2, y2, "두께 (T)", sheet.thickness || "-", valFs, true, "#1d4ed8");
+      svgContent += cell(m2, y1, m3, y2, "수량 (QTY)", sheet.quantity || "-", valFs - 0.1, true);
+      svgContent += cell(m3, y1, tx + tw, y2, "표면처리 / 도장 (FINISH)", (sheet.finish || "-").slice(0, 18), valFs - 0.1, true, sheet.finish ? "#991b1b" : "#000000");
+
+      svgContent += cell(tx, y2, b1, yBot, "도면번호 / 품번", (sheet.drawingNo || `DWG-00${sheetNum}`).slice(0, 22), valFs - 0.15, true);
+      svgContent += cell(b1, y2, b2, yBot, "축척", sheet.scaleLabel || "NS", valFs - 0.2);
+      svgContent += cell(b2, y2, b3, yBot, "용지", `${paper} ${orientKr}`, valFs - 0.2);
+      svgContent += cell(b3, y2, b4, yBot, "출력날짜", sheet.printDate || new Date().toISOString().slice(0, 10), valFs - 0.15);
+      svgContent += cell(b4, y2, tx + tw, yBot, "시트", `${sheetNum}/${total}`, valFs - 0.15, true);
+
+      return `<div class="sheet-page" style="width:${pw}mm;height:${ph}mm;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${pw} ${ph}" width="${pw}mm" height="${ph}mm">${svgContent}</svg></div>`;
+    });
+
+    return `<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<title>도곽 프로 벡터 도면 출력</title>
+<style>
+  @page { size: ${firstM.paperW}mm ${firstM.paperH}mm; margin: 0; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #334155;
+    font-family: "Malgun Gothic", "맑은 고딕", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 18px;
+    padding: 18px;
+  }
+  .sheet-page {
+    background: #ffffff;
+    box-shadow: 0 10px 30px rgba(0,0,0,0.45);
+    max-width: 100%;
+    height: auto !important;
+  }
+  .sheet-page svg {
+    display: block;
+    width: 100%;
+    height: auto;
+    font-family: "Malgun Gothic", "맑은 고딕", "Noto Sans KR", sans-serif;
+  }
+  @media print {
+    body { background: #fff; padding: 0; gap: 0; display: block; }
+    .sheet-page {
+      box-shadow: none;
+      max-width: none;
+      page-break-after: always;
+      break-after: page;
+    }
+    .sheet-page:last-child { page-break-after: auto; break-after: auto; }
+    .sheet-page svg { width: 100%; height: 100%; }
+  }
+</style>
+</head>
+<body>${svgPages.join("\n")}</body>
+</html>`;
+  }
+
+  // =========================================================================
+  // 6. Pure-JS Cleaned DXF Exporter (No Server Needed!)
+  // =========================================================================
+  function exportSheetToDxfInBrowser(entitiesById, sheet) {
+    const ents = (sheet.entityIds || []).map((id) => entitiesById.get(id)).filter(Boolean);
+    const m = getLayoutMetrics(sheet.paper || "A4", sheet.orientation || "landscape");
+    const scale = Math.max(Number(sheet.scale) || 1, 1e-6);
+
+    let cx = 0, cy = 0;
+    if (ents.length) {
+      let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+      for (const e of ents) {
+        if (e.bbox[0] < minx) minx = e.bbox[0];
+        if (e.bbox[1] < miny) miny = e.bbox[1];
+        if (e.bbox[2] > maxx) maxx = e.bbox[2];
+        if (e.bbox[3] > maxy) maxy = e.bbox[3];
+      }
+      cx = (minx + maxx) * 0.5;
+      cy = (miny + maxy) * 0.5;
+    }
+
+    const ox = cx - (m.drawX + m.drawW * 0.5) * scale;
+    const oy = cy - (m.drawY + m.drawH * 0.5) * scale;
+    const wpt = (mx, my) => [ox + mx * scale, oy + my * scale];
+
+    const out = [
+      "0", "SECTION", "2", "HEADER", "9", "$INSUNITS", "70", "4", "0", "ENDSEC",
+      "0", "SECTION", "2", "ENTITIES",
+    ];
+
+    function emitLine(x1, y1, x2, y2, layer) {
+      out.push("0", "LINE", "8", layer, "10", x1.toFixed(4), "20", y1.toFixed(4), "11", x2.toFixed(4), "21", y2.toFixed(4));
+    }
+    function emitRect(mx, my, mw, mh, layer) {
+      const p1 = wpt(mx, my), p2 = wpt(mx + mw, my), p3 = wpt(mx + mw, my + mh), p4 = wpt(mx, my + mh);
+      emitLine(p1[0], p1[1], p2[0], p2[1], layer);
+      emitLine(p2[0], p2[1], p3[0], p3[1], layer);
+      emitLine(p3[0], p3[1], p4[0], p4[1], layer);
+      emitLine(p4[0], p4[1], p1[0], p1[1], layer);
+    }
+
+    for (const e of ents) {
+      if (e.type === "polyline" && e.pts && e.pts.length >= 2) {
+        for (let i = 0; i < e.pts.length - 1; i++) {
+          emitLine(e.pts[i][0], e.pts[i][1], e.pts[i + 1][0], e.pts[i + 1][1], e.layer || "DRAWING");
+        }
+      } else if (e.type === "circle") {
+        out.push("0", "CIRCLE", "8", e.layer || "DRAWING", "10", e.x.toFixed(4), "20", e.y.toFixed(4), "40", e.r.toFixed(4));
+      } else if (e.type === "text") {
+        const line = (e.text || "").split(/\r?\n/)[0];
+        if (line) {
+          out.push("0", "TEXT", "8", e.layer || "TEXT", "10", e.x.toFixed(4), "20", e.y.toFixed(4), "40", Math.max(e.height || 2.5, 0.5).toFixed(4), "1", line, "50", (e.rotation || 0).toFixed(2));
+        }
+      }
+    }
+
+    emitRect(0, 0, m.paperW, m.paperH, "FRAME_BORDER");
+    emitRect(m.innerX, m.innerY, m.innerW, m.innerH, "FRAME_BORDER");
+    emitRect(m.innerX, m.innerY, m.notesW, m.tbH, "TITLE_BLOCK");
+    emitRect(m.innerX + m.innerW - m.tbW, m.innerY, m.tbW, m.tbH, "TITLE_BLOCK");
+
+    out.push("0", "ENDSEC", "0", "EOF");
+    return new Blob([out.join("\r\n")], { type: "application/dxf;charset=utf-8" });
+  }
+
+  window.CadClientEngine = {
+    parseDxfInBrowser,
+    parseDwgInBrowser,
+    createSampleDocumentInBrowser,
+    autoDetectGroupsJS,
+    renderSheetsToVectorPrintHtml,
+    exportSheetToDxfInBrowser,
+  };
+})();

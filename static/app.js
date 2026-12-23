@@ -1,0 +1,2429 @@
+/* 도곽 프로 (DWG 자동 도곽 & 출력기) — High-Performance 60FPS CAD Canvas Engine */
+(() => {
+  "use strict";
+
+  const PAPER_MM = {
+    A4: [210, 297],
+    A3: [297, 420],
+  };
+
+  const STANDARD_SCALES = [
+    0.5, 1, 1.5, 2, 2.5, 3, 4, 5, 6, 7.5, 8, 10, 12, 15, 20, 25, 30, 40, 50,
+    60, 75, 100, 125, 150, 200, 250, 300, 400, 500, 750, 1000, 2000,
+  ];
+
+  const CALLOUT_WORDS = ["비트로", "사발", "사라", "가공", "삽입", "깊이", "관통", "탭", "드릴", "THRU", "DP"];
+  const TITLE_WORDS = [
+    "도", "평면", "단면", "양면", "상세", "배치", "브라켓", "플랜지", "플레이트",
+    "기둥", "기계", "배관", "커플링", "조립", "부품", "판넬", "프레임",
+    "MDF", "PW", "EA", "생피", "흑색", "백색", "판", "목", "보강", "받침", "고정", "커버", "측면", "전면", "후면", "상판", "하판",
+    "DETAIL", "PLAN", "SECTION", "ASSY",
+  ];
+
+  // =========================================================================
+  // Application State
+  // =========================================================================
+  const state = {
+    backendMode: "browser",   // "local" (Python+ODA server) | "browser" (Netlify pure client-side)
+    doc: null,
+    entitiesById: new Map(),
+    islands: [],              // Pre-clustered micro-islands from backend for <1ms hover/BFS
+    entityToIsland: new Map(), // entityId -> island index
+    visibleLayers: new Set(),
+    sheets: [],
+    activeSheetId: null,
+    nextSheetNum: 1,
+    mode: "select",           // "select" | "merge" | "drop" | "split" | "pan"
+    tolerance: 80,
+    darkBg: true,
+    hideExcluded: false,
+    subClusterOverlay: null,
+    undoStack: [],
+    today: new Date().toISOString().slice(0, 10),
+    defaults: loadSavedDefaults(),
+
+    cam: {
+      cx: 0,
+      cy: 0,
+      zoom: 1,
+    },
+
+    pointer: {
+      isDown: false,
+      button: 0,
+      isPanning: false,
+      isBoxSelecting: false,
+      startSx: 0,
+      startSy: 0,
+      currSx: 0,
+      currSy: 0,
+      lastSx: 0,
+      lastSy: 0,
+      wx: 0,
+      wy: 0,
+      hoverIds: new Set(),
+    },
+
+    previewBlobUrl: null,
+    previewSheets: [],
+    previewFilename: "도곽출력.pdf",
+  };
+
+  function loadSavedDefaults() {
+    try {
+      const raw = localStorage.getItem("dwg_frame_plotter_defaults");
+      if (raw) return JSON.parse(raw);
+    } catch (_) {}
+    return {
+      project: "도면 정리 프로젝트",
+      author: "",
+      checker: "",
+      approver: "",
+      colorMode: "clarity",
+      textScale: "1.25",
+      lineBoost: "1.05",
+      showZones: true,
+    };
+  }
+
+  function saveDefaults() {
+    try {
+      localStorage.setItem("dwg_frame_plotter_defaults", JSON.stringify(state.defaults));
+    } catch (_) {}
+  }
+
+  // =========================================================================
+  // DOM & Offscreen Base Layer Cache (60 FPS for 30,000+ entities)
+  // =========================================================================
+  const $ = (id) => document.getElementById(id);
+  const canvas = $("cadCanvas");
+  const ctx = canvas.getContext("2d");
+
+  const baseCanvas = document.createElement("canvas");
+  const baseCtx = baseCanvas.getContext("2d");
+  let baseDirty = true;
+  let rafId = null;
+
+  function invalidateBase() {
+    baseDirty = true;
+    scheduleDraw();
+  }
+
+  function scheduleDraw() {
+    if (rafId !== null) return;
+    rafId = requestAnimationFrame(() => {
+      rafId = null;
+      draw();
+    });
+  }
+
+  const els = {
+    docNameLabel: $("docNameLabel"),
+    fileInput: $("fileInput"),
+    btnSample: $("btnSample"),
+    btnWelcomeSample: $("btnWelcomeSample"),
+    btnAutoAll: $("btnAutoAll"),
+    btnUndo: $("btnUndo"),
+    btnFit: $("btnFit"),
+    btnTheme: $("btnTheme"),
+    btnHideExcluded: $("btnHideExcluded"),
+    btnSettings: $("btnSettings"),
+    btnPrintCurrent: $("btnPrintCurrent"),
+    btnPrintAll: $("btnPrintAll"),
+    tolSlider: $("tolSlider"),
+    tolInput: $("tolInput"),
+    tolBadge: $("tolBadge"),
+    btnReclusterActive: $("btnReclusterActive"),
+    btnTightenSplit: $("btnTightenSplit"),
+    sheetCount: $("sheetCount"),
+    sheetList: $("sheetList"),
+    btnClearSheets: $("btnClearSheets"),
+    layerCount: $("layerCount"),
+    layerList: $("layerList"),
+    btnToggleAllLayers: $("btnToggleAllLayers"),
+    dropZone: $("dropZone"),
+    dropOverlay: $("dropOverlay"),
+    loadingOverlay: $("loadingOverlay"),
+    loadingText: $("loadingText"),
+    welcomeCard: $("welcomeCard"),
+    modeBanner: $("modeBanner"),
+    statusCoord: $("statusCoord"),
+    statusZoom: $("statusZoom"),
+    statusEntities: $("statusEntities"),
+    statusOda: $("statusOda"),
+    noSheetSelected: $("noSheetSelected"),
+    sheetInspector: $("sheetInspector"),
+    activeEntityCount: $("activeEntityCount"),
+    paperSeg: $("paperSeg"),
+    orientSeg: $("orientSeg"),
+    scaleModeSeg: $("scaleModeSeg"),
+    manualScaleRow: $("manualScaleRow"),
+    inputManualScale: $("inputManualScale"),
+    scalePills: $("scalePills"),
+    btnResetOffset: $("btnResetOffset"),
+    metaTitle: $("metaTitle"),
+    metaDrawingNo: $("metaDrawingNo"),
+    metaDate: $("metaDate"),
+    metaMaterial: $("metaMaterial"),
+    metaThickness: $("metaThickness"),
+    metaQuantity: $("metaQuantity"),
+    metaFinish: $("metaFinish"),
+    metaProject: $("metaProject"),
+    metaAuthor: $("metaAuthor"),
+    metaChecker: $("metaChecker"),
+    metaApprover: $("metaApprover"),
+    metaNotes: $("metaNotes"),
+    noteChips: $("noteChips"),
+    btnApplyCommonMeta: $("btnApplyCommonMeta"),
+    selectColorMode: $("selectColorMode"),
+    selectTextScale: $("selectTextScale"),
+    selectLineBoost: $("selectLineBoost"),
+    chkZones: $("chkZones"),
+    btnExportCurrentPdf: $("btnExportCurrentPdf"),
+    btnDownloadCurrentPdf: $("btnDownloadCurrentPdf"),
+    btnDownloadCurrentDxf: $("btnDownloadCurrentDxf"),
+    btnDeleteActiveSheet: $("btnDeleteActiveSheet"),
+    printModal: $("printModal"),
+    printModalTitle: $("printModalTitle"),
+    pdfPreviewFrame: $("pdfPreviewFrame"),
+    btnBrowserPrint: $("btnBrowserPrint"),
+    btnWindowsDirectPrint: $("btnWindowsDirectPrint"),
+    btnModalDownloadPdf: $("btnModalDownloadPdf"),
+    settingsModal: $("settingsModal"),
+    inputOdaPath: $("inputOdaPath"),
+    odaSaveMsg: $("odaSaveMsg"),
+    btnSaveOda: $("btnSaveOda"),
+    toast: $("toast"),
+  };
+
+  let toastTimer = null;
+  function showToast(msg, duration = 2600) {
+    els.toast.textContent = msg;
+    els.toast.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => els.toast.classList.add("hidden"), duration);
+  }
+
+  function setLoading(show, text = "도면을 변환하고 분석하는 중...") {
+    els.loadingText.textContent = text;
+    els.loadingOverlay.classList.toggle("hidden", !show);
+  }
+
+  // =========================================================================
+  // Layout & Frame Math (mirrors clustering.py 1:1)
+  // =========================================================================
+  function getPaperDims(paper = "A4", orientation = "landscape") {
+    const [shortSide, longSide] = PAPER_MM[paper] || PAPER_MM.A4;
+    return orientation === "portrait" ? [shortSide, longSide] : [longSide, shortSide];
+  }
+
+  function getLayoutMetrics(paper = "A4", orientation = "landscape") {
+    const [pw, ph] = getPaperDims(paper, orientation);
+    const margin = 6;
+    const leftMargin = paper === "A3" ? 9 : 7.5;
+    const innerX = leftMargin;
+    const innerY = margin;
+    const innerW = pw - leftMargin - margin;
+    const innerH = ph - 2 * margin;
+    const tbW = paper === "A3" ? Math.min(220, innerW * 0.62) : Math.min(168, innerW * 0.64);
+    const tbH = paper === "A3" ? 30 : 26;
+    const notesW = Math.max(innerW - tbW, 40);
+    const pad = 4;
+    return {
+      paperW: pw,
+      paperH: ph,
+      margin,
+      leftMargin,
+      innerX,
+      innerY,
+      innerW,
+      innerH,
+      tbW,
+      tbH,
+      notesW,
+      drawX: innerX + pad,
+      drawY: innerY + tbH + pad,
+      drawW: innerW - 2 * pad,
+      drawH: innerH - tbH - 2 * pad,
+    };
+  }
+
+  function computeEntitiesBbox(ids) {
+    let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+    for (const id of ids) {
+      const e = state.entitiesById.get(id);
+      if (!e) continue;
+      const b = e.bbox;
+      if (b[0] < minx) minx = b[0];
+      if (b[1] < miny) miny = b[1];
+      if (b[2] > maxx) maxx = b[2];
+      if (b[3] > maxy) maxy = b[3];
+    }
+    if (!Number.isFinite(minx)) return [0, 0, 100, 100];
+    return [minx, miny, maxx, maxy];
+  }
+
+  function recomputeSheetGeometry(sheet) {
+    const ids = sheet.entityIds;
+    const bbox = computeEntitiesBbox(ids);
+    const w = Math.max(bbox[2] - bbox[0], 1e-3);
+    const h = Math.max(bbox[3] - bbox[1], 1e-3);
+
+    const orientation =
+      !sheet.orientPref || sheet.orientPref === "auto"
+        ? (w >= h * 0.92 ? "landscape" : "portrait")
+        : sheet.orientPref;
+
+    const paper =
+      !sheet.paperPref || sheet.paperPref === "auto"
+        ? (Math.max(w, h) > 900 || ids.length >= 450 ? "A3" : "A4")
+        : sheet.paperPref;
+
+    const m = getLayoutMetrics(paper, orientation);
+    const rawScale = Math.max(w / m.drawW, h / m.drawH);
+
+    let scale;
+    const mode = sheet.scaleMode || "fit";
+    if (mode === "manual" && sheet.manualScale > 0) {
+      scale = Number(sheet.manualScale);
+    } else if (mode === "fit") {
+      scale = rawScale * 1.03;
+    } else {
+      scale = STANDARD_SCALES.find((s) => s >= rawScale * 1.02);
+      if (!scale) scale = Math.ceil((rawScale * 1.05) / 100) * 100;
+    }
+
+    let scaleLabel;
+    if (mode === "fit") {
+      scaleLabel = scale >= 1 ? `NS (1:${scale.toFixed(1)})` : `NS (${(1 / scale).toFixed(1)}:1)`;
+    } else if (scale < 1) {
+      const inv = +(1 / scale).toFixed(2);
+      scaleLabel = `${inv}:1`;
+    } else {
+      scaleLabel = `1:${Number.isInteger(scale) ? scale : +scale.toFixed(2)}`;
+    }
+
+    const cx = (bbox[0] + bbox[2]) * 0.5;
+    const cy = (bbox[1] + bbox[3]) * 0.5;
+    const drawCxMm = m.drawX + m.drawW * 0.5 + (sheet.offsetX || 0);
+    const drawCyMm = m.drawY + m.drawH * 0.5 + (sheet.offsetY || 0);
+
+    const paperX0 = cx - drawCxMm * scale;
+    const paperY0 = cy - drawCyMm * scale;
+    const paperX1 = paperX0 + m.paperW * scale;
+    const paperY1 = paperY0 + m.paperH * scale;
+
+    sheet.paper = paper;
+    sheet.orientation = orientation;
+    sheet.scale = scale;
+    sheet.scaleLabel = scaleLabel;
+    sheet.entityBbox = bbox;
+    sheet.frameBbox = [paperX0, paperY0, paperX1, paperY1];
+    sheet.metrics = m;
+    return sheet;
+  }
+
+  const PART_NO_RE = /\b([A-Z]{2,6}\d{2,}[A-Z0-9-]*)\b/;
+  const MAT_RE = /\b(SPCC|SPHC|SCP-?1|SECC|SGCC|EGI|SUS\d*|AL\d*|SS400|CR|GI|MDF|PW|PB|PC|PVC)\b/i;
+  const THICK_RE = /(\d+(?:\.\d+)?)\s*T\b/i;
+  const QTY_RE = /(?:[xX×]\s*)?(\d+\s*EA(?:\s*좌,우\(1조\))?)/i;
+  const FINISH_WORDS = [
+    "흑색도장", "백색도장", "분체도장", "무광도장", "유광도장", "전착도장",
+    "아연도금", "니켈도금", "크롬도금", "아노다이징", "헤어라인", "도장마스킹",
+    "흑색 단면", "백색 단면", "흑색 양면", "백색 양면", "생피", "무도장", "도장",
+  ];
+  const PROCESS_NOTE_WORDS = [
+    "스탠드볼트", "스탠드오프", "버링탭", "버링", "배선고리", "도장마스킹",
+    "코너 용접", "용접", "인쇄사양", "펨너트", "PEM", "리벳", "절곡",
+    "비트로", "사발", "사라", "보링", "가공", "면취", "카운터싱크", "탭",
+  ];
+
+  function extractSheetMetadata(ids, fallbackTitle, fallbackNo) {
+    const meta = {
+      project: state.defaults.project || "도면 정리 프로젝트",
+      title: fallbackTitle,
+      drawingNo: fallbackNo,
+      material: "",
+      thickness: "",
+      quantity: "",
+      finish: "",
+      notes: "",
+    };
+
+    const specCandidates = [];
+    const processNotes = [];
+    const seenNotes = new Set();
+
+    for (const id of ids) {
+      const e = state.entitiesById.get(id);
+      if (!e || e.type !== "text") continue;
+      const lines = (e.text || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+      if (!lines.length) continue;
+      const joined = lines.join(" ");
+
+      const hasMatOrQty = MAT_RE.test(joined) || THICK_RE.test(joined) || QTY_RE.test(joined);
+      const hasPartNo = PART_NO_RE.test(joined);
+      if ((lines.length >= 3 && (hasMatOrQty || hasPartNo)) || (hasPartNo && hasMatOrQty)) {
+        specCandidates.push(lines);
+        continue;
+      }
+
+      if (PROCESS_NOTE_WORDS.some((w) => joined.includes(w))) {
+        if (!seenNotes.has(joined) && joined.length <= 60) {
+          seenNotes.add(joined);
+          processNotes.push(joined);
+        }
+      }
+    }
+
+    if (specCandidates.length) {
+      specCandidates.sort((a, b) => {
+        const sa = (PART_NO_RE.test(a.join(" ")) ? 10 : 0) + (THICK_RE.test(a.join(" ")) ? 5 : 0) + a.length;
+        const sb = (PART_NO_RE.test(b.join(" ")) ? 10 : 0) + (THICK_RE.test(b.join(" ")) ? 5 : 0) + b.length;
+        return sb - sa;
+      });
+      const best = specCandidates[0];
+      const titleCandidates = [];
+      let detectedProject = "";
+
+      best.forEach((ln, idx) => {
+        const mNo = ln.match(PART_NO_RE);
+        const mMat = ln.match(MAT_RE);
+        const mThk = ln.match(THICK_RE);
+        const mQty = ln.match(QTY_RE);
+        const finHit = FINISH_WORDS.find((fw) => ln.includes(fw));
+        let isSpec = false;
+
+        if (mNo && ln.length <= 28) { meta.drawingNo = mNo[1]; isSpec = true; }
+        if (mMat) { meta.material = mMat[1].toUpperCase(); isSpec = true; }
+        if (mThk) { meta.thickness = `${mThk[1]}T`; isSpec = true; }
+        if (mQty) { meta.quantity = mQty[1].trim(); isSpec = true; }
+        if (finHit && ln.length <= 20) { meta.finish = ln; isSpec = true; }
+        if (ln === "용접" || ln === "코너 용접") {
+          if (!seenNotes.has(ln)) { seenNotes.add(ln); processNotes.push(ln); }
+          isSpec = true;
+        }
+        if (!isSpec) {
+          if (idx === 0 && best.length >= 3 && !detectedProject) detectedProject = ln.slice(0, 30);
+          else titleCandidates.push(ln);
+        }
+      });
+
+      if (detectedProject) meta.project = detectedProject;
+      if (titleCandidates.length) meta.title = titleCandidates[0].slice(0, 40);
+    } else {
+      meta.title = suggestTitle(ids, fallbackTitle);
+      const mMat = meta.title.match(MAT_RE);
+      const mThk = meta.title.match(THICK_RE);
+      const mQty = meta.title.match(QTY_RE);
+      const finHit = FINISH_WORDS.find((fw) => meta.title.includes(fw));
+      if (mMat) meta.material = mMat[1].toUpperCase();
+      if (mThk) meta.thickness = `${mThk[1]}T`;
+      if (mQty) meta.quantity = mQty[1].trim();
+      if (finHit) meta.finish = finHit;
+    }
+
+    if (processNotes.length) {
+      meta.notes = processNotes.slice(0, 5).map((n) => `• ${n}`).join("\n");
+    }
+    return meta;
+  }
+
+  function suggestTitle(ids, fallback) {
+    let best = null;
+    let bestScore = 0;
+
+    for (const id of ids) {
+      const e = state.entitiesById.get(id);
+      if (!e || e.type !== "text") continue;
+      const line = (e.text || "").split(/\r?\n/)[0].trim();
+      if (line.length < 2) continue;
+      const stripped = line.replace(/[0-9.\-+×xX*/()\[\]°±Ø∅RMCZ\s,ㅡ~]/gi, "");
+      if (stripped.length === 0) continue;
+      if (CALLOUT_WORDS.some((w) => line.includes(w))) continue;
+      if (/[Ø∅°±]/.test(line)) continue;
+      const kw = TITLE_WORDS.some((k) => line.toUpperCase().includes(k)) ? 50 : 0;
+      if (kw === 0) continue;
+      const score = kw + (e.height || 2.5) * 1.5 + Math.min(line.length, 24);
+      if (score > bestScore) {
+        bestScore = score;
+        best = line.slice(0, 36);
+      }
+    }
+    return best || fallback;
+  }
+
+  // =========================================================================
+  // Fast Island-Based Hit-Testing & Real-Time Clustering (<1ms on 30k ents)
+  // =========================================================================
+  function distPointToSeg(px, py, x1, y1, x2, y2) {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const l2 = dx * dx + dy * dy;
+    if (l2 < 1e-9) return Math.hypot(px - x1, py - y1);
+    let t = ((px - x1) * dx + (py - y1) * dy) / l2;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+  }
+
+  function distPointToEntity(wx, wy, e) {
+    const b = e.bbox;
+    const bx = Math.max(0, Math.max(b[0] - wx, wx - b[2]));
+    const by = Math.max(0, Math.max(b[1] - wy, wy - b[3]));
+    const bboxDist = Math.hypot(bx, by);
+    if (e.type === "text") return bboxDist;
+    if (e.type === "circle") {
+      const dCenter = Math.hypot(wx - e.x, wy - e.y);
+      return Math.min(Math.abs(dCenter - e.r), dCenter <= e.r ? 0.5 * Math.abs(dCenter - e.r) : dCenter - e.r);
+    }
+    if (e.type === "polyline" && e.pts && e.pts.length >= 2) {
+      let best = Infinity;
+      for (let i = 0; i < e.pts.length - 1; i++) {
+        const d = distPointToSeg(wx, wy, e.pts[i][0], e.pts[i][1], e.pts[i + 1][0], e.pts[i + 1][1]);
+        if (d < best) best = d;
+      }
+      return best;
+    }
+    return bboxDist;
+  }
+
+  function bboxesWithin(a, b, tol) {
+    const dx = Math.max(0, Math.max(a[0] - b[2], b[0] - a[2]));
+    const dy = Math.max(0, Math.max(a[1] - b[3], b[1] - a[3]));
+    return dx * dx + dy * dy <= tol * tol;
+  }
+
+  function hitTestEntity(wx, wy, subsetIds = null) {
+    const pickWorldTol = Math.max(12 / state.cam.zoom, 2.0);
+    let bestId = null;
+    let bestDist = pickWorldTol;
+
+    // Fast two-level hit test: check island bboxes first (usually ~300-600 islands)
+    for (let ii = 0; ii < state.islands.length; ii++) {
+      const isl = state.islands[ii];
+      const ib = isl.bbox;
+      if (wx < ib[0] - bestDist || wx > ib[2] + bestDist || wy < ib[1] - bestDist || wy > ib[3] + bestDist) {
+        continue;
+      }
+      const ids = isl.ids;
+      for (let k = 0; k < ids.length; k++) {
+        const id = ids[k];
+        if (subsetIds && !subsetIds.has(id)) continue;
+        const e = state.entitiesById.get(id);
+        if (!e || !state.visibleLayers.has(e.layer)) continue;
+        const b = e.bbox;
+        if (wx < b[0] - bestDist || wx > b[2] + bestDist || wy < b[1] - bestDist || wy > b[3] + bestDist) {
+          continue;
+        }
+        const d = distPointToEntity(wx, wy, e);
+        if (d < bestDist) {
+          bestDist = d;
+          bestId = e.id;
+        }
+      }
+    }
+    return bestId;
+  }
+
+  function expandIslandsFromSeeds(seedEntityIds, tol, excludeEntitySet = null, restrictToEntitySet = null) {
+    const seedIslandIdx = new Set();
+    for (const id of seedEntityIds) {
+      const ii = state.entityToIsland.get(id);
+      if (ii !== undefined) seedIslandIdx.add(ii);
+    }
+
+    const visited = new Set(seedIslandIdx);
+    const queue = [...seedIslandIdx];
+    const islands = state.islands;
+
+    // If user explicitly clicked a giant enclosing box, return just that box (don't expand it into everything inside)
+    if (queue.length === 1 && islands[queue[0]]?.giant) {
+      return islands[queue[0]].ids.filter((id) => {
+        const e = state.entitiesById.get(id);
+        return e && state.visibleLayers.has(e.layer) && (!excludeEntitySet || !excludeEntitySet.has(id)) && (!restrictToEntitySet || restrictToEntitySet.has(id));
+      });
+    }
+
+    // BFS over ~300-700 islands -> runs in <1ms!
+    let head = 0;
+    while (head < queue.length) {
+      const curIdx = queue[head++];
+      const cur = islands[curIdx];
+      if (!cur || cur.giant) continue;
+      const cb = cur.bbox;
+
+      for (let j = 0; j < islands.length; j++) {
+        if (visited.has(j)) continue;
+        const cand = islands[j];
+        if (cand.giant) continue;
+        if (restrictToEntitySet) {
+          // Check if candidate island has at least one entity in restrictToEntitySet
+          let hasMember = false;
+          for (let k = 0; k < cand.ids.length; k++) {
+            if (restrictToEntitySet.has(cand.ids[k])) {
+              hasMember = true;
+              break;
+            }
+          }
+          if (!hasMember) continue;
+        }
+        if (bboxesWithin(cb, cand.bbox, tol)) {
+          visited.add(j);
+          queue.push(j);
+        }
+      }
+    }
+
+    const out = [];
+    for (const ii of visited) {
+      const ids = islands[ii].ids;
+      for (let k = 0; k < ids.length; k++) {
+        const id = ids[k];
+        if (excludeEntitySet && excludeEntitySet.has(id)) continue;
+        if (restrictToEntitySet && !restrictToEntitySet.has(id)) continue;
+        const e = state.entitiesById.get(id);
+        if (e && state.visibleLayers.has(e.layer)) out.push(id);
+      }
+    }
+    return out;
+  }
+
+  function entitiesInWorldBox(x0, y0, x1, y1, subsetIds = null) {
+    const minx = Math.min(x0, x1);
+    const maxx = Math.max(x0, x1);
+    const miny = Math.min(y0, y1);
+    const maxy = Math.max(y0, y1);
+    const result = [];
+
+    for (let ii = 0; ii < state.islands.length; ii++) {
+      const isl = state.islands[ii];
+      const ib = isl.bbox;
+      if (ib[2] < minx || ib[0] > maxx || ib[3] < miny || ib[1] > maxy) continue;
+      for (let k = 0; k < isl.ids.length; k++) {
+        const id = isl.ids[k];
+        if (subsetIds && !subsetIds.has(id)) continue;
+        const e = state.entitiesById.get(id);
+        if (!e || !state.visibleLayers.has(e.layer)) continue;
+        const b = e.bbox;
+        if (b[2] >= minx && b[0] <= maxx && b[3] >= miny && b[1] <= maxy) {
+          result.push(id);
+        }
+      }
+    }
+    return result;
+  }
+
+  // =========================================================================
+  // Undo & Sheet Management
+  // =========================================================================
+  function pushUndo() {
+    const snap = {
+      sheets: state.sheets.map((s) => ({
+        ...s,
+        entityIds: [...s.entityIds],
+      })),
+      activeSheetId: state.activeSheetId,
+      nextSheetNum: state.nextSheetNum,
+    };
+    state.undoStack.push(snap);
+    if (state.undoStack.length > 40) state.undoStack.shift();
+  }
+
+  function performUndo() {
+    if (!state.undoStack.length) {
+      showToast("되돌릴 작업이 없습니다.");
+      return;
+    }
+    const snap = state.undoStack.pop();
+    state.sheets = snap.sheets.map((s) => recomputeSheetGeometry(s));
+    state.activeSheetId = snap.activeSheetId;
+    state.nextSheetNum = snap.nextSheetNum;
+    state.subClusterOverlay = null;
+    renderSidebar();
+    renderInspector();
+    invalidateBase();
+    showToast("이전 상태로 되돌렸습니다.");
+  }
+
+  function getActiveSheet() {
+    return state.sheets.find((s) => s.id === state.activeSheetId) || null;
+  }
+
+  function createSheetFromIds(entityIds, customTitle = null) {
+    if (!entityIds || !entityIds.length) return null;
+    pushUndo();
+    const num = state.nextSheetNum++;
+    const stem = state.doc ? state.doc.stem : "도면";
+    const meta = extractSheetMetadata(entityIds, `${stem} #${num}`, `DWG-${String(num).padStart(3, "0")}`);
+    const sheet = {
+      id: `sheet-${Date.now()}-${num}`,
+      title: customTitle || meta.title,
+      drawingNo: meta.drawingNo,
+      material: meta.material,
+      thickness: meta.thickness,
+      quantity: meta.quantity,
+      finish: meta.finish,
+      notes: meta.notes,
+      printDate: state.today,
+      project: meta.project || state.defaults.project || "도면 정리 프로젝트",
+      author: state.defaults.author || "",
+      checker: state.defaults.checker || "",
+      approver: state.defaults.approver || "",
+      paperPref: "auto",
+      orientPref: "auto",
+      scaleMode: "fit",
+      manualScale: 10,
+      offsetX: 0,
+      offsetY: 0,
+      entityIds: [...new Set(entityIds)],
+      selectedForPrint: true,
+    };
+    recomputeSheetGeometry(sheet);
+    state.sheets.push(sheet);
+    state.activeSheetId = sheet.id;
+    state.subClusterOverlay = null;
+    renderSidebar();
+    renderInspector();
+    invalidateBase();
+    showToast(`도곽 생성: ${sheet.title} (${sheet.paper} ${sheet.orientation === "landscape" ? "가로" : "세로"}, ${sheet.scaleLabel})`);
+    return sheet;
+  }
+
+  function selectSheet(sheetId, focusCamera = false) {
+    state.activeSheetId = sheetId;
+    state.subClusterOverlay = null;
+    renderSidebar();
+    renderInspector();
+    const s = getActiveSheet();
+    if (s && focusCamera && s.frameBbox) {
+      fitCameraToBounds(s.frameBbox, 0.16);
+    } else {
+      invalidateBase();
+    }
+  }
+
+  function deleteSheet(sheetId) {
+    pushUndo();
+    state.sheets = state.sheets.filter((s) => s.id !== sheetId);
+    if (state.activeSheetId === sheetId) {
+      state.activeSheetId = state.sheets.length ? state.sheets[0].id : null;
+    }
+    state.subClusterOverlay = null;
+    renderSidebar();
+    renderInspector();
+    invalidateBase();
+  }
+
+  // =========================================================================
+  // Camera & Coordinate Transforms
+  // =========================================================================
+  function resizeCanvas() {
+    const rect = canvas.parentElement.getBoundingClientRect();
+    const dpr = window.devicePixelRatio || 1;
+    const w = Math.max(1, Math.floor(rect.width * dpr));
+    const h = Math.max(1, Math.floor(rect.height * dpr));
+
+    canvas.width = w;
+    canvas.height = h;
+    canvas.style.width = `${rect.width}px`;
+    canvas.style.height = `${rect.height}px`;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+    baseCanvas.width = w;
+    baseCanvas.height = h;
+    baseCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    invalidateBase();
+  }
+
+  function worldToScreen(wx, wy) {
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    return [
+      (wx - state.cam.cx) * state.cam.zoom + w * 0.5,
+      (state.cam.cy - wy) * state.cam.zoom + h * 0.5,
+    ];
+  }
+
+  function screenToWorld(sx, sy) {
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    return [
+      (sx - w * 0.5) / state.cam.zoom + state.cam.cx,
+      state.cam.cy - (sy - h * 0.5) / state.cam.zoom,
+    ];
+  }
+
+  function fitCameraToBounds(bounds, padRatio = 0.1) {
+    if (!bounds) return;
+    const w = Math.max(canvas.clientWidth, 200);
+    const h = Math.max(canvas.clientHeight - 26, 200);
+    const bw = Math.max(bounds[2] - bounds[0], 10);
+    const bh = Math.max(bounds[3] - bounds[1], 10);
+    state.cam.cx = (bounds[0] + bounds[2]) * 0.5;
+    state.cam.cy = (bounds[1] + bounds[3]) * 0.5;
+    const scaleX = (w * (1 - padRatio * 2)) / bw;
+    const scaleY = (h * (1 - padRatio * 2)) / bh;
+    state.cam.zoom = Math.min(scaleX, scaleY);
+    els.statusZoom.textContent = `줌: ${Math.round(state.cam.zoom * 100)}%`;
+    invalidateBase();
+  }
+
+  // =========================================================================
+  // Batched High-Speed Base Canvas Rendering (Viewport Culled)
+  // =========================================================================
+  const lightColorCache = new Map();
+  function mapCanvasColor(hex) {
+    if (state.darkBg) return hex || "#e2e8f0";
+    if (!hex) return "#111827";
+    let cached = lightColorCache.get(hex);
+    if (cached) return cached;
+    const h = hex.replace("#", "");
+    const r = parseInt(h.slice(0, 2), 16);
+    const g = parseInt(h.slice(2, 4), 16);
+    const b = parseInt(h.slice(4, 6), 16);
+    const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+    if (lum > 180) {
+      cached = (Math.max(r, g, b) - Math.min(r, g, b) < 30)
+        ? "#0f172a"
+        : `rgb(${Math.round(r * 0.5)}, ${Math.round(g * 0.5)}, ${Math.round(b * 0.5)})`;
+    } else {
+      cached = hex;
+    }
+    lightColorCache.set(hex, cached);
+    return cached;
+  }
+
+  function renderBaseLayer() {
+    baseDirty = false;
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    baseCtx.fillStyle = state.darkBg ? "#0b1120" : "#f8fafc";
+    baseCtx.fillRect(0, 0, w, h);
+    if (!state.doc) return;
+
+    drawGrid(baseCtx, w, h);
+
+    const activeSheet = getActiveSheet();
+    const activeSet = activeSheet ? new Set(activeSheet.entityIds) : null;
+
+    // Viewport world bounds for fast frustum culling
+    const [vwMinX, vwMaxY] = screenToWorld(0, 0);
+    const [vwMaxX, vwMinY] = screenToWorld(w, h);
+    const zoom = state.cam.zoom;
+    const cx = state.cam.cx;
+    const cy = state.cam.cy;
+    const halfW = w * 0.5;
+    const halfH = h * 0.5;
+
+    // Optional sub-cluster color map
+    const subColors = ["#38bdf8", "#f472b6", "#34d399", "#fbbf24", "#a78bfa", "#fb7185", "#2dd4bf"];
+    const subColorMap = new Map();
+    if (state.subClusterOverlay) {
+      state.subClusterOverlay.forEach((grp, idx) => {
+        const c = subColors[idx % subColors.length];
+        grp.forEach((id) => subColorMap.set(id, c));
+      });
+    }
+
+    // Draw inactive sheet frames underneath
+    state.sheets.forEach((s, idx) => {
+      if (s.id !== state.activeSheetId) {
+        drawSheetFrameOverlay(baseCtx, s, false, idx + 1, state.sheets.length);
+      }
+    });
+
+    // Batch polylines & circles by style key -> huge speedup on 28,000+ entities!
+    const lineBuckets = new Map(); // key -> { color, width, alpha, dashed, items: [] }
+    const textsToDraw = [];
+
+    const entities = state.doc.entities;
+    const visLayers = state.visibleLayers;
+    const dimAlpha = state.darkBg ? 0.24 : 0.22;
+
+    for (let i = 0; i < entities.length; i++) {
+      const e = entities[i];
+      if (!visLayers.has(e.layer)) continue;
+
+      const b = e.bbox;
+      if (b[2] < vwMinX || b[0] > vwMaxX || b[3] < vwMinY || b[1] > vwMaxY) continue;
+
+      const inActive = activeSet ? activeSet.has(e.id) : false;
+      if (state.hideExcluded && activeSet && !inActive) continue;
+
+      // Skip microscopic sub-pixel dots when zoomed far out
+      if ((b[2] - b[0]) * zoom < 0.35 && (b[3] - b[1]) * zoom < 0.35) continue;
+
+      let col;
+      let alpha;
+      let lw;
+      const role = e.role || "geometry";
+      const roleColor = () => {
+        if (role === "dim") return state.darkBg ? "#60a5fa" : "#2563eb";
+        if (role === "note") return state.darkBg ? "#fde047" : "#991b1b";
+        if (role === "dim_text") return state.darkBg ? "#e0f2fe" : "#0f172a";
+        return state.darkBg ? "#f8fafc" : "#000000";
+      };
+
+      if (subColorMap.has(e.id)) {
+        col = subColorMap.get(e.id);
+        alpha = 1.0;
+        lw = 1.65;
+      } else if (activeSet) {
+        col = roleColor();
+        alpha = inActive ? 1.0 : dimAlpha;
+        lw = inActive ? (role === "dim" ? 0.95 : 1.55) : 0.8;
+      } else {
+        col = roleColor();
+        alpha = 0.95;
+        lw = role === "dim" ? 0.85 : 1.25;
+      }
+
+      if (e.type === "text") {
+        const pxH = e.height * zoom;
+        if (pxH >= 3.2) {
+          textsToDraw.push({ e, col, alpha, pxH, role });
+        }
+        continue;
+      }
+
+      const key = `${col}|${lw}|${alpha}|${e.dashed ? 1 : 0}`;
+      let bucket = lineBuckets.get(key);
+      if (!bucket) {
+        bucket = { color: col, width: lw, alpha, dashed: !!e.dashed, items: [] };
+        lineBuckets.set(key, bucket);
+      }
+      bucket.items.push(e);
+    }
+
+    // Flush batched paths (typically only 4-10 stroke() calls total for 28,000 entities!)
+    for (const bucket of lineBuckets.values()) {
+      baseCtx.save();
+      baseCtx.globalAlpha = bucket.alpha;
+      baseCtx.strokeStyle = bucket.color;
+      baseCtx.lineWidth = bucket.width;
+      if (bucket.dashed) baseCtx.setLineDash([6, 4]);
+      baseCtx.beginPath();
+
+      const items = bucket.items;
+      for (let i = 0; i < items.length; i++) {
+        const e = items[i];
+        if (e.type === "polyline") {
+          const pts = e.pts;
+          if (!pts || pts.length < 2) continue;
+          baseCtx.moveTo((pts[0][0] - cx) * zoom + halfW, (cy - pts[0][1]) * zoom + halfH);
+          for (let k = 1; k < pts.length; k++) {
+            baseCtx.lineTo((pts[k][0] - cx) * zoom + halfW, (cy - pts[k][1]) * zoom + halfH);
+          }
+        } else if (e.type === "circle") {
+          const sr = e.r * zoom;
+          if (sr >= 0.45) {
+            const sx = (e.x - cx) * zoom + halfW;
+            const sy = (cy - e.y) * zoom + halfH;
+            baseCtx.moveTo(sx + sr, sy);
+            baseCtx.arc(sx, sy, sr, 0, Math.PI * 2);
+          }
+        }
+      }
+      baseCtx.stroke();
+      baseCtx.restore();
+    }
+
+    // Render readable texts with clean halo backdrop so notes never blend into lines
+    const haloBg = state.darkBg ? "rgba(11, 17, 32, 0.78)" : "rgba(255, 255, 255, 0.86)";
+    for (let i = 0; i < textsToDraw.length; i++) {
+      const { e, col, alpha, pxH, role } = textsToDraw[i];
+      const sx = (e.x - cx) * zoom + halfW;
+      const sy = (cy - e.y) * zoom + halfH;
+      const fs = Math.min(Math.max(pxH * 1.15, role === "note" ? 10 : 8.5), 42);
+      baseCtx.save();
+      baseCtx.globalAlpha = alpha;
+      baseCtx.translate(sx, sy);
+      if (e.rotation) baseCtx.rotate((-e.rotation * Math.PI) / 180);
+      baseCtx.font = `${role === "note" ? "700 " : "600 "}${fs}px "Malgun Gothic", sans-serif`;
+      baseCtx.textBaseline = "bottom";
+      const lines = (e.text || "").split(/\r?\n/);
+      for (let ln = 0; ln < lines.length; ln++) {
+        const txt = lines[ln];
+        const yOff = ln * fs * 1.24;
+        if (alpha > 0.5 && fs >= 9) {
+          const tw = baseCtx.measureText(txt).width;
+          baseCtx.fillStyle = haloBg;
+          baseCtx.fillRect(-2, yOff - fs - 1, tw + 4, fs + 3);
+        }
+        baseCtx.fillStyle = col;
+        baseCtx.fillText(txt, 0, yOff);
+      }
+      baseCtx.restore();
+    }
+
+    // Active sheet frame on top
+    if (activeSheet) {
+      const idx = state.sheets.findIndex((s) => s.id === activeSheet.id);
+      drawSheetFrameOverlay(baseCtx, activeSheet, true, idx + 1, state.sheets.length);
+    }
+  }
+
+  function draw() {
+    if (baseDirty) renderBaseLayer();
+
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    // Blit cached base CAD scene in <1ms!
+    ctx.drawImage(baseCanvas, 0, 0, w, h);
+
+    if (!state.doc) return;
+
+    // Draw hover highlight overlay (batched)
+    const hoverSet = state.pointer.hoverIds;
+    if (hoverSet.size > 0) {
+      const hCol =
+        state.mode === "merge"
+          ? "#10b981"
+          : state.mode === "drop"
+          ? "#ef4444"
+          : state.mode === "split"
+          ? "#f59e0b"
+          : "#38bdf8";
+
+      const zoom = state.cam.zoom;
+      const cx = state.cam.cx;
+      const cy = state.cam.cy;
+      const halfW = w * 0.5;
+      const halfH = h * 0.5;
+
+      ctx.save();
+      ctx.strokeStyle = hCol;
+      ctx.lineWidth = 2.1;
+      ctx.beginPath();
+      let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+
+      for (const id of hoverSet) {
+        const e = state.entitiesById.get(id);
+        if (!e) continue;
+        const b = e.bbox;
+        if (b[0] < minx) minx = b[0];
+        if (b[1] < miny) miny = b[1];
+        if (b[2] > maxx) maxx = b[2];
+        if (b[3] > maxy) maxy = b[3];
+
+        if (e.type === "polyline" && e.pts && e.pts.length >= 2) {
+          ctx.moveTo((e.pts[0][0] - cx) * zoom + halfW, (cy - e.pts[0][1]) * zoom + halfH);
+          for (let k = 1; k < e.pts.length; k++) {
+            ctx.lineTo((e.pts[k][0] - cx) * zoom + halfW, (cy - e.pts[k][1]) * zoom + halfH);
+          }
+        } else if (e.type === "circle") {
+          const sr = e.r * zoom;
+          if (sr >= 0.4) {
+            const sx = (e.x - cx) * zoom + halfW;
+            const sy = (cy - e.y) * zoom + halfH;
+            ctx.moveTo(sx + sr, sy);
+            ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+          }
+        }
+      }
+      ctx.stroke();
+
+      // Subtle dashed bounding preview box around hovered group
+      if (Number.isFinite(minx)) {
+        const [bx0, byTop] = worldToScreen(minx, maxy);
+        const [bx1, byBot] = worldToScreen(maxx, miny);
+        ctx.fillStyle = hCol + "16";
+        ctx.strokeStyle = hCol;
+        ctx.lineWidth = 1.3;
+        ctx.setLineDash([5, 4]);
+        ctx.fillRect(bx0 - 4, byTop - 4, (bx1 - bx0) + 8, (byBot - byTop) + 8);
+        ctx.strokeRect(bx0 - 4, byTop - 4, (bx1 - bx0) + 8, (byBot - byTop) + 8);
+      }
+      ctx.restore();
+    }
+
+    // Draw marquee selection box
+    if (state.pointer.isBoxSelecting) {
+      const x = Math.min(state.pointer.startSx, state.pointer.currSx);
+      const y = Math.min(state.pointer.startSy, state.pointer.currSy);
+      const bw = Math.abs(state.pointer.currSx - state.pointer.startSx);
+      const bh = Math.abs(state.pointer.currSy - state.pointer.startSy);
+      ctx.save();
+      const boxCol =
+        state.mode === "merge"
+          ? "#10b981"
+          : state.mode === "drop"
+          ? "#ef4444"
+          : state.mode === "split"
+          ? "#f59e0b"
+          : "#38bdf8";
+      ctx.fillStyle = boxCol + "26";
+      ctx.strokeStyle = boxCol;
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([5, 4]);
+      ctx.fillRect(x, y, bw, bh);
+      ctx.strokeRect(x, y, bw, bh);
+      ctx.restore();
+    }
+  }
+
+  function drawSheetFrameOverlay(targetCtx, sheet, isActive, sheetIdx, totalSheets) {
+    const fb = sheet.frameBbox;
+    const m = sheet.metrics;
+    if (!fb || !m) return;
+    const scale = sheet.scale;
+    const ox = fb[0];
+    const oy = fb[1];
+
+    const mmToScreen = (mx, my) => worldToScreen(ox + mx * scale, oy + my * scale);
+    const [pLeft, pTop] = mmToScreen(0, m.paperH);
+    const [pRight, pBot] = mmToScreen(m.paperW, 0);
+    const pwPx = pRight - pLeft;
+    const phPx = pBot - pTop;
+
+    targetCtx.save();
+    targetCtx.fillStyle = isActive
+      ? (state.darkBg ? "rgba(56, 189, 248, 0.06)" : "rgba(59, 130, 246, 0.05)")
+      : (state.darkBg ? "rgba(148, 163, 184, 0.03)" : "rgba(100, 116, 139, 0.04)");
+    targetCtx.fillRect(pLeft, pTop, pwPx, phPx);
+
+    targetCtx.strokeStyle = isActive ? "#38bdf8" : "#64748b";
+    targetCtx.lineWidth = isActive ? 2.2 : 1.2;
+    targetCtx.setLineDash(isActive ? [] : [6, 4]);
+    targetCtx.strokeRect(pLeft, pTop, pwPx, phPx);
+    targetCtx.setLineDash([]);
+
+    const [iLeft, iTop] = mmToScreen(m.innerX, m.innerY + m.innerH);
+    const [iRight, iBot] = mmToScreen(m.innerX + m.innerW, m.innerY);
+    targetCtx.strokeStyle = isActive ? "#0ea5e9" : "#94a3b8";
+    targetCtx.lineWidth = isActive ? 1.5 : 0.9;
+    targetCtx.strokeRect(iLeft, iTop, iRight - iLeft, iBot - iTop);
+
+    // Bottom-Left Notes Box (주석란) live preview
+    const [nLeft, nTop] = mmToScreen(m.innerX, m.innerY + m.tbH);
+    const [nRight, nBot] = mmToScreen(m.innerX + (m.notesW || 0), m.innerY);
+    const nwPx = nRight - nLeft;
+    const thPx = nBot - nTop;
+
+    if (nwPx > 30 && thPx > 12) {
+      targetCtx.fillStyle = state.darkBg ? "rgba(15, 23, 42, 0.86)" : "rgba(255, 255, 255, 0.92)";
+      targetCtx.fillRect(nLeft, nTop, nwPx, thPx);
+      targetCtx.strokeStyle = isActive ? "#38bdf8" : "#94a3b8";
+      targetCtx.lineWidth = isActive ? 1.2 : 0.85;
+      targetCtx.strokeRect(nLeft, nTop, nwPx, thPx);
+
+      const fsNote = Math.max(6, Math.min(9.5, thPx * 0.22));
+      targetCtx.fillStyle = state.darkBg ? "#cbd5e1" : "#1e293b";
+      targetCtx.font = `700 ${fsNote}px "Malgun Gothic", sans-serif`;
+      targetCtx.textAlign = "left";
+      targetCtx.textBaseline = "top";
+      targetCtx.fillText("주석 / 특기사항 (NOTES)", nLeft + 4, nTop + 3);
+      const nLines = (sheet.notes || "• 일반공차 ±0.2mm / 버 제거").split(/\r?\n/).filter(Boolean).slice(0, 3);
+      targetCtx.font = `${Math.max(5.5, fsNote - 0.8)}px "Malgun Gothic", sans-serif`;
+      nLines.forEach((ln, idx) => {
+        targetCtx.fillText(ln.slice(0, 34), nLeft + 4, nTop + 4 + (idx + 1) * (fsNote + 2));
+      });
+    }
+
+    const txMm = m.innerX + m.innerW - m.tbW;
+    const tyMm = m.innerY;
+    const [tLeft, tTop] = mmToScreen(txMm, tyMm + m.tbH);
+    const [tRight, tBot] = mmToScreen(txMm + m.tbW, tyMm);
+    const twPx = tRight - tLeft;
+
+    targetCtx.fillStyle = state.darkBg ? "rgba(15, 23, 42, 0.9)" : "rgba(255, 255, 255, 0.94)";
+    targetCtx.fillRect(tLeft, tTop, twPx, thPx);
+    targetCtx.strokeStyle = isActive ? "#38bdf8" : "#94a3b8";
+    targetCtx.lineWidth = isActive ? 1.3 : 0.9;
+    targetCtx.strokeRect(tLeft, tTop, twPx, thPx);
+
+    if (twPx > 55 && thPx > 16) {
+      const y1 = tTop + thPx * 0.38;
+      const y2 = tTop + thPx * 0.69;
+      targetCtx.beginPath();
+      targetCtx.moveTo(tLeft, y1); targetCtx.lineTo(tRight, y1);
+      targetCtx.moveTo(tLeft, y2); targetCtx.lineTo(tRight, y2);
+      targetCtx.moveTo(tLeft + twPx * 0.24, tTop); targetCtx.lineTo(tLeft + twPx * 0.24, y2);
+      targetCtx.moveTo(tLeft + twPx * 0.42, y1); targetCtx.lineTo(tLeft + twPx * 0.42, y2);
+      targetCtx.moveTo(tLeft + twPx * 0.64, y1); targetCtx.lineTo(tLeft + twPx * 0.64, y2);
+      targetCtx.moveTo(tLeft + twPx * 0.30, y2); targetCtx.lineTo(tLeft + twPx * 0.30, tBot);
+      targetCtx.moveTo(tLeft + twPx * 0.50, y2); targetCtx.lineTo(tLeft + twPx * 0.50, tBot);
+      targetCtx.stroke();
+
+      const fsMain = Math.max(6.5, Math.min(11.5, thPx * 0.24));
+      const fsSub = Math.max(5.5, Math.min(9.0, thPx * 0.19));
+      targetCtx.fillStyle = state.darkBg ? "#f1f5f9" : "#0f172a";
+      targetCtx.textAlign = "left";
+      targetCtx.textBaseline = "middle";
+
+      const r1Y = tTop + (y1 - tTop) * 0.52;
+      const r2Y = y1 + (y2 - y1) * 0.52;
+      const r3Y = y2 + (tBot - y2) * 0.52;
+      targetCtx.font = `600 ${fsSub}px "Malgun Gothic", sans-serif`;
+      targetCtx.fillText((sheet.project || "프로젝트").slice(0, 12), tLeft + 4, r1Y);
+      targetCtx.font = `700 ${fsMain}px "Malgun Gothic", sans-serif`;
+      targetCtx.fillText((sheet.title || "도면").slice(0, 24), tLeft + twPx * 0.25, r1Y);
+
+      targetCtx.font = `600 ${fsSub}px "Malgun Gothic", sans-serif`;
+      targetCtx.fillText(`재질: ${sheet.material || "-"}`, tLeft + 4, r2Y);
+      targetCtx.fillText(sheet.thickness || "-", tLeft + twPx * 0.26, r2Y);
+      targetCtx.fillText(sheet.quantity || "-", tLeft + twPx * 0.44, r2Y);
+      targetCtx.fillText((sheet.finish || "-").slice(0, 14), tLeft + twPx * 0.66, r2Y);
+
+      targetCtx.font = `${fsSub}px "Malgun Gothic", sans-serif`;
+      targetCtx.fillText((sheet.drawingNo || `DWG-00${sheetIdx}`).slice(0, 16), tLeft + 4, r3Y);
+      targetCtx.fillText(sheet.scaleLabel || "NS", tLeft + twPx * 0.32, r3Y);
+      targetCtx.fillText(`${sheet.paper} · ${sheet.printDate || state.today}`, tLeft + twPx * 0.52, r3Y);
+    }
+
+    const tagText = `#${sheetIdx} ${sheet.title}  [${sheet.paper} ${sheet.orientation === "landscape" ? "가로" : "세로"} · ${sheet.scaleLabel}]`;
+    targetCtx.font = `700 11.5px "Malgun Gothic", sans-serif`;
+    const tagW = targetCtx.measureText(tagText).width + 14;
+    const tagH = 22;
+    const tagY = pTop - tagH - 4;
+    targetCtx.fillStyle = isActive ? "#0284c7" : "#334155";
+    targetCtx.beginPath();
+    targetCtx.roundRect(pLeft, tagY, tagW, tagH, 5);
+    targetCtx.fill();
+    targetCtx.fillStyle = "#ffffff";
+    targetCtx.textAlign = "left";
+    targetCtx.textBaseline = "middle";
+    targetCtx.fillText(tagText, pLeft + 7, tagY + tagH * 0.5);
+
+    targetCtx.restore();
+  }
+
+  function drawGrid(targetCtx, w, h) {
+    const targetPx = 70;
+    const rawStep = targetPx / state.cam.zoom;
+    const mag = Math.pow(10, Math.floor(Math.log10(Math.max(rawStep, 1e-4))));
+    let step = mag;
+    if (rawStep / mag > 5) step = mag * 10;
+    else if (rawStep / mag > 2) step = mag * 5;
+    else if (rawStep / mag > 1) step = mag * 2;
+
+    const [wx0, wyTop] = screenToWorld(0, 0);
+    const [wx1, wyBot] = screenToWorld(w, h);
+    const startX = Math.floor(wx0 / step) * step;
+    const startY = Math.floor(wyBot / step) * step;
+
+    targetCtx.save();
+    targetCtx.strokeStyle = state.darkBg ? "rgba(148, 163, 184, 0.07)" : "rgba(15, 23, 42, 0.06)";
+    targetCtx.lineWidth = 1;
+    targetCtx.beginPath();
+    for (let x = startX; x <= wx1; x += step) {
+      const [sx] = worldToScreen(x, 0);
+      targetCtx.moveTo(sx, 0);
+      targetCtx.lineTo(sx, h);
+    }
+    for (let y = startY; y <= wyTop; y += step) {
+      const [, sy] = worldToScreen(0, y);
+      targetCtx.moveTo(0, sy);
+      targetCtx.lineTo(w, sy);
+    }
+    targetCtx.stroke();
+    targetCtx.restore();
+  }
+
+  // =========================================================================
+  // Pointer Events (Click, Hover Preview, Drag Box, Zoom, Pan)
+  // =========================================================================
+  function getCanvasPos(ev) {
+    const rect = canvas.getBoundingClientRect();
+    return [ev.clientX - rect.left, ev.clientY - rect.top];
+  }
+
+  function computeHoverIds(wx, wy) {
+    const out = new Set();
+    if (!state.doc || state.mode === "pan") return out;
+    const active = getActiveSheet();
+
+    if (state.mode === "select") {
+      const hit = hitTestEntity(wx, wy);
+      if (hit !== null) {
+        const ids = expandIslandsFromSeeds([hit], state.tolerance);
+        ids.forEach((id) => out.add(id));
+      }
+    } else if (state.mode === "merge") {
+      const hit = hitTestEntity(wx, wy);
+      if (hit !== null) {
+        const activeSet = active ? new Set(active.entityIds) : null;
+        const ids = expandIslandsFromSeeds([hit], state.tolerance, activeSet, null);
+        ids.forEach((id) => out.add(id));
+      }
+    } else if ((state.mode === "drop" || state.mode === "split") && active) {
+      const activeSet = new Set(active.entityIds);
+      const hit = hitTestEntity(wx, wy, activeSet);
+      if (hit !== null) {
+        if (state.subClusterOverlay) {
+          const found = state.subClusterOverlay.find((g) => g.includes(hit));
+          if (found) {
+            found.forEach((id) => out.add(id));
+            return out;
+          }
+        }
+        // Highlight just the clicked micro-island inside the active sheet (ideal for dropping 1 view/part!)
+        const ii = state.entityToIsland.get(hit);
+        if (ii !== undefined) {
+          const isl = state.islands[ii];
+          for (const id of isl.ids) {
+            if (activeSet.has(id)) out.add(id);
+          }
+        } else {
+          out.add(hit);
+        }
+      }
+    }
+    return out;
+  }
+
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+  canvas.addEventListener("mousedown", (e) => {
+    if (!state.doc) return;
+    const [sx, sy] = getCanvasPos(e);
+    state.pointer.isDown = true;
+    state.pointer.button = e.button;
+    state.pointer.startSx = sx;
+    state.pointer.startSy = sy;
+    state.pointer.currSx = sx;
+    state.pointer.currSy = sy;
+    state.pointer.lastSx = sx;
+    state.pointer.lastSy = sy;
+
+    if (e.button === 1 || e.button === 2 || state.mode === "pan") {
+      state.pointer.isPanning = true;
+      canvas.style.cursor = "grabbing";
+    } else if (e.button === 0) {
+      state.pointer.isBoxSelecting = false;
+    }
+  });
+
+  window.addEventListener("mousemove", (e) => {
+    if (!state.doc) return;
+    const [sx, sy] = getCanvasPos(e);
+    const [wx, wy] = screenToWorld(sx, sy);
+    state.pointer.wx = wx;
+    state.pointer.wy = wy;
+    els.statusCoord.textContent = `X: ${wx.toFixed(1)}, Y: ${wy.toFixed(1)}`;
+
+    if (state.pointer.isPanning) {
+      const dx = sx - state.pointer.lastSx;
+      const dy = sy - state.pointer.lastSy;
+      state.cam.cx -= dx / state.cam.zoom;
+      state.cam.cy += dy / state.cam.zoom;
+      state.pointer.lastSx = sx;
+      state.pointer.lastSy = sy;
+      invalidateBase();
+      return;
+    }
+
+    if (state.pointer.isDown && state.pointer.button === 0) {
+      state.pointer.currSx = sx;
+      state.pointer.currSy = sy;
+      const dist = Math.hypot(sx - state.pointer.startSx, sy - state.pointer.startSy);
+      if (dist > 6 && (state.mode === "merge" || state.mode === "drop" || state.mode === "split" || state.mode === "select")) {
+        state.pointer.isBoxSelecting = true;
+      }
+      scheduleDraw();
+      return;
+    }
+
+    if (e.target === canvas) {
+      state.pointer.hoverIds = computeHoverIds(wx, wy);
+      scheduleDraw();
+    }
+  });
+
+  window.addEventListener("mouseup", (e) => {
+    if (!state.pointer.isDown) return;
+    const [sx, sy] = getCanvasPos(e);
+
+    if (state.pointer.isPanning) {
+      state.pointer.isPanning = false;
+      state.pointer.isDown = false;
+      updateCursorForMode();
+      return;
+    }
+
+    if (state.pointer.button === 0 && state.doc) {
+      const [wx0, wy0] = screenToWorld(state.pointer.startSx, state.pointer.startSy);
+      const [wx1, wy1] = screenToWorld(sx, sy);
+
+      if (state.pointer.isBoxSelecting) {
+        handleBoxAction(wx0, wy0, wx1, wy1);
+      } else {
+        handleClickAction(wx1, wy1);
+      }
+    }
+
+    state.pointer.isDown = false;
+    state.pointer.isBoxSelecting = false;
+    scheduleDraw();
+  });
+
+  canvas.addEventListener("wheel", (e) => {
+    if (!state.doc) return;
+    e.preventDefault();
+    const [sx, sy] = getCanvasPos(e);
+    const [wxBefore, wyBefore] = screenToWorld(sx, sy);
+    const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
+    state.cam.zoom = Math.max(0.002, Math.min(200, state.cam.zoom * factor));
+    const [wxAfter, wyAfter] = screenToWorld(sx, sy);
+    state.cam.cx += wxBefore - wxAfter;
+    state.cam.cy += wyBefore - wyAfter;
+    els.statusZoom.textContent = `줌: ${Math.round(state.cam.zoom * 100)}%`;
+    invalidateBase();
+  }, { passive: false });
+
+  function handleClickAction(wx, wy) {
+    const active = getActiveSheet();
+
+    if (state.mode === "select") {
+      const hit = hitTestEntity(wx, wy);
+      if (hit !== null) {
+        const owner = state.sheets.find((s) => s.entityIds.includes(hit));
+        if (owner) {
+          selectSheet(owner.id, false);
+          showToast(`도곽 선택됨: ${owner.title}`);
+          return;
+        }
+        const ids = expandIslandsFromSeeds([hit], state.tolerance);
+        createSheetFromIds(ids);
+        return;
+      }
+      const frameHit = state.sheets.find((s) => {
+        const f = s.frameBbox;
+        return f && wx >= f[0] && wx <= f[2] && wy >= f[1] && wy <= f[3];
+      });
+      if (frameHit) {
+        selectSheet(frameHit.id, false);
+      }
+      return;
+    }
+
+    if (state.mode === "merge") {
+      if (!active) {
+        showToast("먼저 도형을 클릭해 도곽을 하나 만들어 주세요.");
+        return;
+      }
+      const hit = hitTestEntity(wx, wy);
+      if (hit === null) return;
+
+      const otherSheet = state.sheets.find((s) => s.id !== active.id && s.entityIds.includes(hit));
+      pushUndo();
+      if (otherSheet) {
+        active.entityIds = [...new Set([...active.entityIds, ...otherSheet.entityIds])];
+        state.sheets = state.sheets.filter((s) => s.id !== otherSheet.id);
+        recomputeSheetGeometry(active);
+        renderSidebar();
+        renderInspector();
+        invalidateBase();
+        showToast(`두 도곽을 하나로 합쳤습니다! (${active.paper} ${active.scaleLabel})`);
+        return;
+      }
+
+      const activeSet = new Set(active.entityIds);
+      const addIds = expandIslandsFromSeeds([hit], state.tolerance, activeSet, null);
+      if (!addIds.length) return;
+      active.entityIds = [...new Set([...active.entityIds, ...addIds])];
+      recomputeSheetGeometry(active);
+      renderSidebar();
+      renderInspector();
+      invalidateBase();
+      showToast(`+${addIds.length}개 요소를 합쳤습니다 → ${active.paper} ${active.scaleLabel}`);
+      return;
+    }
+
+    if (state.mode === "drop" || state.mode === "split") {
+      if (!active) {
+        showToast("먼저 수정할 도곽을 선택해 주세요.");
+        return;
+      }
+      const idsToDrop = [...computeHoverIds(wx, wy)];
+      if (!idsToDrop.length) {
+        showToast("현재 도곽 안의 요소를 클릭하거나 드래그 박스로 지정하세요.");
+        return;
+      }
+      applyDropOrSplit(active, idsToDrop, state.mode === "split");
+    }
+  }
+
+  function handleBoxAction(wx0, wy0, wx1, wy1) {
+    const active = getActiveSheet();
+
+    if (state.mode === "select") {
+      const ids = entitiesInWorldBox(wx0, wy0, wx1, wy1);
+      if (ids.length) createSheetFromIds(ids);
+      return;
+    }
+
+    if (state.mode === "merge") {
+      if (!active) {
+        const ids = entitiesInWorldBox(wx0, wy0, wx1, wy1);
+        if (ids.length) createSheetFromIds(ids);
+        return;
+      }
+      const ids = entitiesInWorldBox(wx0, wy0, wx1, wy1);
+      const activeSet = new Set(active.entityIds);
+      const added = ids.filter((id) => !activeSet.has(id));
+      if (!added.length) return;
+      pushUndo();
+      active.entityIds = [...active.entityIds, ...added];
+      recomputeSheetGeometry(active);
+      renderSidebar();
+      renderInspector();
+      invalidateBase();
+      showToast(`박스 선택으로 +${added.length}개 요소 합치기 완료!`);
+      return;
+    }
+
+    if (state.mode === "drop" || state.mode === "split") {
+      if (!active) return;
+      const activeSet = new Set(active.entityIds);
+      const picked = entitiesInWorldBox(wx0, wy0, wx1, wy1, activeSet);
+      if (!picked.length) return;
+      applyDropOrSplit(active, picked, state.mode === "split");
+    }
+  }
+
+  function applyDropOrSplit(active, targetIds, makeNewSheet) {
+    const dropSet = new Set(targetIds);
+    const remaining = active.entityIds.filter((id) => !dropSet.has(id));
+    if (!remaining.length) {
+      showToast("모든 요소를 떨굴 수는 없습니다. 도곽 삭제를 이용해 주세요.");
+      return;
+    }
+    pushUndo();
+    active.entityIds = remaining;
+    recomputeSheetGeometry(active);
+    state.subClusterOverlay = null;
+
+    if (makeNewSheet) {
+      const num = state.nextSheetNum++;
+      const stem = state.doc ? state.doc.stem : "도면";
+      const meta = extractSheetMetadata(targetIds, `${stem} #${num}`, `DWG-${String(num).padStart(3, "0")}`);
+      const newSheet = {
+        id: `sheet-${Date.now()}-${num}`,
+        title: meta.title,
+        drawingNo: meta.drawingNo,
+        material: meta.material,
+        thickness: meta.thickness,
+        quantity: meta.quantity,
+        finish: meta.finish,
+        notes: meta.notes,
+        printDate: state.today,
+        project: meta.project || active.project,
+        author: active.author,
+        checker: active.checker,
+        approver: active.approver,
+        paperPref: "auto",
+        orientPref: "auto",
+        scaleMode: "fit",
+        manualScale: 10,
+        offsetX: 0,
+        offsetY: 0,
+        entityIds: [...targetIds],
+        selectedForPrint: true,
+      };
+      recomputeSheetGeometry(newSheet);
+      state.sheets.push(newSheet);
+      showToast(`분리 완료! 새 도곽 "${newSheet.title}" 생성됨`);
+    } else {
+      showToast(`-${targetIds.length}개 요소 떨구기 완료 → ${active.paper} ${active.scaleLabel}`);
+    }
+
+    renderSidebar();
+    renderInspector();
+    invalidateBase();
+  }
+
+  // =========================================================================
+  // UI Mode & Controls
+  // =========================================================================
+  const MODE_MESSAGES = {
+    select: "도형을 클릭(또는 드래그 박스)하면 가장 적합한 A4/A3 도곽이 자동으로 그려집니다.",
+    merge: "합치기(+) 모드: 같은 형상의 떨어진 부분이나 다른 도곽을 클릭·드래그하여 합치세요.",
+    drop: "떨구기(-) 모드: 현재 도곽에서 빼낼 다른 형상·잡선을 클릭하거나 드래그 박스로 제외하세요.",
+    split: "새 도곽 분리 모드: 현재 도곽 안의 다른 형상을 클릭·드래그하면 별도 도곽으로 깔끔히 분리됩니다.",
+    pan: "화면 이동 모드: 드래그하여 도면을 이동하고 휠로 확대/축소하세요.",
+  };
+
+  function setMode(mode) {
+    state.mode = mode;
+    document.querySelectorAll(".btn-mode").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mode === mode);
+    });
+    els.modeBanner.textContent = MODE_MESSAGES[mode] || "";
+    els.modeBanner.className = `mode-banner ${mode}`;
+    updateCursorForMode();
+    state.pointer.hoverIds.clear();
+    scheduleDraw();
+  }
+
+  function updateCursorForMode() {
+    canvas.style.cursor = state.mode === "pan" ? "grab" : "crosshair";
+  }
+
+  document.querySelectorAll(".btn-mode").forEach((btn) => {
+    btn.addEventListener("click", () => setMode(btn.dataset.mode));
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
+      e.preventDefault();
+      performUndo();
+      return;
+    }
+    if (e.key === "1") setMode("select");
+    else if (e.key === "2") setMode("merge");
+    else if (e.key === "3") setMode("drop");
+    else if (e.key === "4") setMode("split");
+    else if (e.key.toLowerCase() === "f" && state.doc) fitCameraToBounds(state.doc.bounds);
+    else if (e.key === "Escape") {
+      state.subClusterOverlay = null;
+      invalidateBase();
+      setMode("select");
+    }
+  });
+
+  function updateTolerance(val) {
+    const v = Math.max(1, Number(val) || 1);
+    state.tolerance = v;
+    els.tolSlider.value = Math.min(Number(els.tolSlider.max), v);
+    els.tolInput.value = v;
+    els.tolBadge.textContent = `${v} mm`;
+  }
+
+  els.tolSlider.addEventListener("input", (e) => updateTolerance(e.target.value));
+  els.tolInput.addEventListener("change", (e) => updateTolerance(e.target.value));
+
+  els.btnReclusterActive.addEventListener("click", () => {
+    const active = getActiveSheet();
+    if (!active) {
+      showToast("먼저 도곽을 하나 선택해 주세요.");
+      return;
+    }
+    pushUndo();
+    const expanded = expandIslandsFromSeeds(active.entityIds, state.tolerance);
+    active.entityIds = expanded;
+    recomputeSheetGeometry(active);
+    state.subClusterOverlay = null;
+    renderSidebar();
+    renderInspector();
+    invalidateBase();
+    showToast(`허용 거리 ${state.tolerance}mm 기준으로 재탐색 완료 (${expanded.length}개 요소)`);
+  });
+
+  els.btnTightenSplit.addEventListener("click", () => {
+    const active = getActiveSheet();
+    if (!active) {
+      showToast("먼저 쪼갤 도곽을 선택해 주세요.");
+      return;
+    }
+    // Group active sheet's entities by their underlying micro-islands -> instant color separation!
+    const activeSet = new Set(active.entityIds);
+    const byIsland = new Map();
+    for (const id of active.entityIds) {
+      const ii = state.entityToIsland.get(id) ?? -id;
+      let arr = byIsland.get(ii);
+      if (!arr) {
+        arr = [];
+        byIsland.set(ii, arr);
+      }
+      arr.push(id);
+    }
+    const groups = [...byIsland.values()].filter((g) => g.some((id) => activeSet.has(id)));
+    state.subClusterOverlay = groups;
+    setMode("drop");
+    invalidateBase();
+    showToast(`${groups.length}개의 세부 덩어리로 표시했습니다. 떨굴 부분을 클릭하세요!`);
+  });
+
+  // =========================================================================
+  // Sidebar & Inspector Rendering
+  // =========================================================================
+  function renderSidebar() {
+    els.sheetCount.textContent = String(state.sheets.length);
+    if (!state.sheets.length) {
+      els.sheetList.innerHTML = `
+        <div class="empty-state">
+          도면을 불러온 뒤<br />원하는 <strong>도형을 클릭</strong>하면<br />A4/A3 도곽이 자동 생성됩니다.
+        </div>`;
+      return;
+    }
+
+    els.sheetList.innerHTML = "";
+    state.sheets.forEach((s, idx) => {
+      const card = document.createElement("div");
+      card.className = `sheet-card ${s.id === state.activeSheetId ? "active" : ""}`;
+      card.innerHTML = `
+        <input type="checkbox" ${s.selectedForPrint ? "checked" : ""} title="일괄 출력에 포함" />
+        <div class="sheet-card-body">
+          <div class="sheet-card-title">#${idx + 1} ${escapeHtml(s.title)}</div>
+          <div class="sheet-card-meta">
+            <span class="sheet-pill">${s.paper} ${s.orientation === "landscape" ? "가로" : "세로"}</span>
+            <span class="sheet-pill">${escapeHtml(s.scaleLabel)}</span>
+            <span>${s.entityIds.length}개</span>
+          </div>
+        </div>
+        <button class="sheet-del" title="도곽 삭제">✕</button>
+      `;
+
+      const chk = card.querySelector('input[type="checkbox"]');
+      chk.addEventListener("click", (e) => {
+        e.stopPropagation();
+        s.selectedForPrint = chk.checked;
+      });
+      card.querySelector(".sheet-del").addEventListener("click", (e) => {
+        e.stopPropagation();
+        deleteSheet(s.id);
+      });
+      card.addEventListener("click", () => selectSheet(s.id, true));
+      els.sheetList.appendChild(card);
+    });
+  }
+
+  function renderLayers() {
+    if (!state.doc) return;
+    els.layerCount.textContent = String(state.doc.layers.length);
+    els.layerList.innerHTML = "";
+    state.doc.layers.forEach((layer) => {
+      const row = document.createElement("label");
+      row.className = "layer-item";
+      const checked = state.visibleLayers.has(layer.name);
+      row.innerHTML = `
+        <input type="checkbox" ${checked ? "checked" : ""} />
+        <span class="layer-swatch" style="background:${layer.color}"></span>
+        <span class="layer-name">${escapeHtml(layer.name)}</span>
+        <span class="layer-cnt">${layer.count}</span>
+      `;
+      row.querySelector("input").addEventListener("change", (e) => {
+        if (e.target.checked) state.visibleLayers.add(layer.name);
+        else state.visibleLayers.delete(layer.name);
+        invalidateBase();
+      });
+      els.layerList.appendChild(row);
+    });
+  }
+
+  function renderInspector() {
+    const s = getActiveSheet();
+    if (!s) {
+      els.noSheetSelected.classList.remove("hidden");
+      els.sheetInspector.classList.add("hidden");
+      return;
+    }
+    els.noSheetSelected.classList.add("hidden");
+    els.sheetInspector.classList.remove("hidden");
+
+    els.activeEntityCount.textContent = `${s.entityIds.length}개 요소`;
+    setSegActive(els.paperSeg, s.paperPref || "auto");
+    setSegActive(els.orientSeg, s.orientPref || "auto");
+    setSegActive(els.scaleModeSeg, s.scaleMode || "standard");
+
+    els.manualScaleRow.classList.toggle("hidden", s.scaleMode !== "manual");
+    els.inputManualScale.value = s.manualScale || s.scale;
+
+    els.metaTitle.value = s.title || "";
+    els.metaDrawingNo.value = s.drawingNo || "";
+    els.metaDate.value = s.printDate || state.today;
+    els.metaMaterial.value = s.material || "";
+    els.metaThickness.value = s.thickness || "";
+    els.metaQuantity.value = s.quantity || "";
+    els.metaFinish.value = s.finish || "";
+    els.metaProject.value = s.project || "";
+    els.metaAuthor.value = s.author || "";
+    els.metaChecker.value = s.checker || "";
+    els.metaApprover.value = s.approver || "";
+    els.metaNotes.value = s.notes || "";
+  }
+
+  function setSegActive(container, val) {
+    container.querySelectorAll("button").forEach((b) => {
+      b.classList.toggle("active", b.dataset.val === val);
+    });
+  }
+
+  els.paperSeg.addEventListener("click", (e) => {
+    const btn = e.target.closest("button");
+    const s = getActiveSheet();
+    if (!btn || !s) return;
+    s.paperPref = btn.dataset.val;
+    recomputeSheetGeometry(s);
+    renderSidebar();
+    renderInspector();
+    invalidateBase();
+  });
+
+  els.orientSeg.addEventListener("click", (e) => {
+    const btn = e.target.closest("button");
+    const s = getActiveSheet();
+    if (!btn || !s) return;
+    s.orientPref = btn.dataset.val;
+    recomputeSheetGeometry(s);
+    renderSidebar();
+    renderInspector();
+    invalidateBase();
+  });
+
+  els.scaleModeSeg.addEventListener("click", (e) => {
+    const btn = e.target.closest("button");
+    const s = getActiveSheet();
+    if (!btn || !s) return;
+    s.scaleMode = btn.dataset.val;
+    if (s.scaleMode === "manual") s.manualScale = s.scale;
+    recomputeSheetGeometry(s);
+    renderSidebar();
+    renderInspector();
+    invalidateBase();
+  });
+
+  els.inputManualScale.addEventListener("input", () => {
+    const s = getActiveSheet();
+    if (!s) return;
+    const v = Number(els.inputManualScale.value);
+    if (v > 0) {
+      s.scaleMode = "manual";
+      s.manualScale = v;
+      recomputeSheetGeometry(s);
+      renderSidebar();
+      invalidateBase();
+    }
+  });
+
+  els.scalePills.addEventListener("click", (e) => {
+    const btn = e.target.closest("button");
+    const s = getActiveSheet();
+    if (!btn || !s) return;
+    s.scaleMode = "manual";
+    s.manualScale = Number(btn.dataset.s);
+    recomputeSheetGeometry(s);
+    renderSidebar();
+    renderInspector();
+    invalidateBase();
+  });
+
+  document.querySelectorAll(".nudge-btns button[data-dx]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const s = getActiveSheet();
+      if (!s) return;
+      s.offsetX = (s.offsetX || 0) + Number(btn.dataset.dx);
+      s.offsetY = (s.offsetY || 0) + Number(btn.dataset.dy);
+      recomputeSheetGeometry(s);
+      invalidateBase();
+    });
+  });
+
+  els.btnResetOffset.addEventListener("click", () => {
+    const s = getActiveSheet();
+    if (!s) return;
+    s.offsetX = 0;
+    s.offsetY = 0;
+    recomputeSheetGeometry(s);
+    invalidateBase();
+  });
+
+  function bindMeta(inputEl, field, persistDefault = false) {
+    inputEl.addEventListener("input", () => {
+      const s = getActiveSheet();
+      if (!s) return;
+      s[field] = inputEl.value;
+      if (persistDefault) {
+        state.defaults[field] = inputEl.value;
+        saveDefaults();
+      }
+      renderSidebar();
+      invalidateBase();
+    });
+  }
+
+  bindMeta(els.metaTitle, "title");
+  bindMeta(els.metaDrawingNo, "drawingNo");
+  bindMeta(els.metaDate, "printDate");
+  bindMeta(els.metaMaterial, "material");
+  bindMeta(els.metaThickness, "thickness");
+  bindMeta(els.metaQuantity, "quantity");
+  bindMeta(els.metaFinish, "finish");
+  bindMeta(els.metaProject, "project", true);
+  bindMeta(els.metaAuthor, "author", true);
+  bindMeta(els.metaChecker, "checker", true);
+  bindMeta(els.metaApprover, "approver", true);
+  bindMeta(els.metaNotes, "notes");
+
+  // 1-click sheet-metal standard note chips
+  els.noteChips.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-note]");
+    const s = getActiveSheet();
+    if (!btn || !s) return;
+    const line = btn.dataset.note;
+    const cur = (s.notes || "").trim();
+    if (cur.includes(line)) {
+      showToast("이미 추가된 주석입니다.");
+      return;
+    }
+    s.notes = cur ? `${cur}\n${line}` : line;
+    els.metaNotes.value = s.notes;
+    invalidateBase();
+  });
+
+  els.btnApplyCommonMeta.addEventListener("click", () => {
+    const s = getActiveSheet();
+    if (!s) return;
+    const baseNotes = (s.notes || "").trim();
+    state.sheets.forEach((sh) => {
+      sh.project = s.project;
+      sh.author = s.author;
+      sh.checker = s.checker;
+      sh.approver = s.approver;
+      sh.printDate = s.printDate;
+      if (baseNotes && !sh.notes) {
+        sh.notes = baseNotes;
+      }
+    });
+    invalidateBase();
+    showToast(`전체 ${state.sheets.length}개 도곽에 공통 항목을 일괄 적용했습니다.`);
+  });
+
+  els.selectColorMode.value = state.defaults.colorMode || "clarity";
+  els.selectTextScale.value = state.defaults.textScale || "1.25";
+  els.selectLineBoost.value = state.defaults.lineBoost || "1.05";
+  els.chkZones.checked = state.defaults.showZones !== false;
+
+  els.selectColorMode.addEventListener("change", () => {
+    state.defaults.colorMode = els.selectColorMode.value;
+    saveDefaults();
+  });
+  els.selectTextScale.addEventListener("change", () => {
+    state.defaults.textScale = els.selectTextScale.value;
+    saveDefaults();
+  });
+  els.selectLineBoost.addEventListener("change", () => {
+    state.defaults.lineBoost = els.selectLineBoost.value;
+    saveDefaults();
+  });
+  els.chkZones.addEventListener("change", () => {
+    state.defaults.showZones = els.chkZones.checked;
+    saveDefaults();
+  });
+
+  els.btnDeleteActiveSheet.addEventListener("click", () => {
+    if (state.activeSheetId) deleteSheet(state.activeSheetId);
+  });
+
+  els.btnClearSheets.addEventListener("click", () => {
+    if (!state.sheets.length) return;
+    pushUndo();
+    state.sheets = [];
+    state.activeSheetId = null;
+    state.nextSheetNum = 1;
+    renderSidebar();
+    renderInspector();
+    invalidateBase();
+  });
+
+  els.btnToggleAllLayers.addEventListener("click", () => {
+    if (!state.doc) return;
+    if (state.visibleLayers.size === state.doc.layers.length) {
+      state.visibleLayers.clear();
+    } else {
+      state.doc.layers.forEach((l) => state.visibleLayers.add(l.name));
+    }
+    renderLayers();
+    invalidateBase();
+  });
+
+  // =========================================================================
+  // Toolbar Extra Buttons
+  // =========================================================================
+  els.btnUndo.addEventListener("click", performUndo);
+  els.btnFit.addEventListener("click", () => {
+    if (state.doc) fitCameraToBounds(state.doc.bounds);
+  });
+  els.btnTheme.addEventListener("click", () => {
+    state.darkBg = !state.darkBg;
+    els.btnTheme.classList.toggle("active", !state.darkBg);
+    invalidateBase();
+  });
+  els.btnHideExcluded.addEventListener("click", () => {
+    state.hideExcluded = !state.hideExcluded;
+    els.btnHideExcluded.classList.toggle("active", state.hideExcluded);
+    invalidateBase();
+    showToast(state.hideExcluded ? "현재 도곽에 포함된 도형만 표시 중" : "전체 도면 표시 중");
+  });
+
+  els.btnAutoAll.addEventListener("click", async () => {
+    if (!state.doc) {
+      showToast("먼저 도면 파일을 불러와 주세요.");
+      return;
+    }
+    setLoading(true, "도면 내 모든 형상을 자동으로 찾고 도곽을 생성하는 중...");
+    try {
+      if (state.backendMode === "local") {
+        const res = await fetch("/api/autodetect", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            tolerance: state.tolerance,
+            visibleLayers: [...state.visibleLayers],
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "자동 분석 실패");
+
+        pushUndo();
+        state.sheets = data.sheets.map((s) => {
+          const merged = {
+            ...s,
+            project: s.project || state.defaults.project || "도면 정리 프로젝트",
+            author: state.defaults.author || "",
+            checker: state.defaults.checker || "",
+            approver: state.defaults.approver || "",
+            paperPref: "auto",
+            orientPref: "auto",
+            manualScale: s.scale,
+          };
+          return recomputeSheetGeometry(merged);
+        });
+      } else {
+        // Pure-browser Netlify mode: fast JS Sweep-and-Prune clustering!
+        await new Promise((r) => setTimeout(r, 20));
+        const groups = window.CadClientEngine.autoDetectGroupsJS(
+          state.islands,
+          state.entitiesById,
+          state.visibleLayers,
+          state.tolerance
+        );
+        pushUndo();
+        const stem = state.doc.stem || "도면";
+        state.sheets = groups.map((ids, idx) => {
+          const num = idx + 1;
+          const meta = extractSheetMetadata(ids, `${stem} #${num}`, `DWG-${String(num).padStart(3, "0")}`);
+          return recomputeSheetGeometry({
+            id: `sheet-${Date.now()}-${num}`,
+            title: meta.title,
+            drawingNo: meta.drawingNo,
+            material: meta.material,
+            thickness: meta.thickness,
+            quantity: meta.quantity,
+            finish: meta.finish,
+            notes: meta.notes,
+            printDate: state.today,
+            project: meta.project || state.defaults.project || "도면 정리 프로젝트",
+            author: state.defaults.author || "",
+            checker: state.defaults.checker || "",
+            approver: state.defaults.approver || "",
+            paperPref: "auto",
+            orientPref: "auto",
+            scaleMode: "fit",
+            manualScale: 10,
+            offsetX: 0,
+            offsetY: 0,
+            entityIds: ids,
+            selectedForPrint: true,
+          });
+        });
+      }
+      state.nextSheetNum = state.sheets.length + 1;
+      state.activeSheetId = state.sheets.length ? state.sheets[0].id : null;
+      renderSidebar();
+      renderInspector();
+      fitCameraToBounds(state.doc.bounds);
+      showToast(`총 ${state.sheets.length}개의 도곽을 자동 생성했습니다!`);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      setLoading(false);
+    }
+  });
+
+  // =========================================================================
+  // File Loading (DWG / DXF Upload & Sample)
+  // =========================================================================
+  function loadParsedDocument(doc) {
+    state.doc = doc;
+    state.entitiesById = new Map(doc.entities.map((e) => [e.id, e]));
+    state.islands = doc.islands || doc.entities.map((e, i) => ({ iid: i, ids: [e.id], bbox: e.bbox, giant: false }));
+    state.entityToIsland = new Map();
+    state.islands.forEach((isl, idx) => {
+      for (let k = 0; k < isl.ids.length; k++) {
+        state.entityToIsland.set(isl.ids[k], idx);
+      }
+    });
+
+    state.visibleLayers = new Set(doc.layers.map((l) => l.name));
+    state.sheets = [];
+    state.activeSheetId = null;
+    state.nextSheetNum = 1;
+    state.undoStack = [];
+    state.subClusterOverlay = null;
+
+    // Auto-calibrate proximity slider to drawing size
+    const bw = Math.max(doc.bounds[2] - doc.bounds[0], 10);
+    const bh = Math.max(doc.bounds[3] - doc.bounds[1], 10);
+    const span = Math.max(bw, bh);
+    const suggestedTol = span > 8000 ? 120 : Math.max(20, Math.min(Math.round(span * 0.015), 150));
+    const maxTol = Math.max(400, Math.min(Math.round(span * 0.06), 1500));
+    els.tolSlider.max = String(maxTol);
+    updateTolerance(suggestedTol);
+
+    els.welcomeCard.classList.add("hidden");
+    els.docNameLabel.textContent = `${doc.filename} (${doc.entityCount.toLocaleString()}개 객체)`;
+    els.statusEntities.textContent = `객체: ${doc.entityCount.toLocaleString()} · 단위형상: ${state.islands.length}개 (${doc.units})`;
+
+    renderLayers();
+    renderSidebar();
+    renderInspector();
+    fitCameraToBounds(doc.bounds);
+    setMode("select");
+    showToast(`"${doc.filename}" 불러오기 완료! 원하는 도형을 클릭하세요.`);
+  }
+
+  async function uploadFile(file) {
+    if (!file) return;
+    const ext = file.name.split(".").pop().toLowerCase();
+    if (ext !== "dwg" && ext !== "dxf") {
+      alert("DWG 또는 DXF 파일만 불러올 수 있습니다.");
+      return;
+    }
+    setLoading(
+      true,
+      state.backendMode === "local"
+        ? `"${file.name}" DWG 변환 및 도면 분석 중...`
+        : `"${file.name}" 브라우저에서 직접 해석 중 (서버 전송 없음)...`
+    );
+    try {
+      if (state.backendMode === "local") {
+        const fd = new FormData();
+        fd.append("file", file);
+        const res = await fetch("/api/upload", { method: "POST", body: fd });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "파일을 열지 못했습니다.");
+        loadParsedDocument(data);
+      } else {
+        const buf = await file.arrayBuffer();
+        const data = ext === "dwg"
+          ? await window.CadClientEngine.parseDwgInBrowser(buf, file.name)
+          : window.CadClientEngine.parseDxfInBrowser(buf, file.name);
+        loadParsedDocument(data);
+      }
+    } catch (err) {
+      alert(`파일 불러오기 오류:\n${err.message}`);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function loadSample() {
+    setLoading(true, "테스트용 지저분한 샘플 도면을 생성하는 중...");
+    try {
+      if (state.backendMode === "local") {
+        const res = await fetch("/api/sample", { method: "POST" });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "샘플 생성 실패");
+        loadParsedDocument(data);
+      } else {
+        await new Promise((r) => setTimeout(r, 20));
+        const data = window.CadClientEngine.createSampleDocumentInBrowser();
+        loadParsedDocument(data);
+      }
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  els.fileInput.addEventListener("change", (e) => {
+    if (e.target.files?.[0]) uploadFile(e.target.files[0]);
+    e.target.value = "";
+  });
+  els.btnSample.addEventListener("click", loadSample);
+  els.btnWelcomeSample.addEventListener("click", loadSample);
+
+  ["dragenter", "dragover"].forEach((evt) => {
+    els.dropZone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      els.dropOverlay.classList.remove("hidden");
+    });
+  });
+  ["dragleave", "drop"].forEach((evt) => {
+    els.dropZone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      if (evt === "drop" || e.target === els.dropOverlay) {
+        els.dropOverlay.classList.add("hidden");
+      }
+    });
+  });
+  els.dropZone.addEventListener("drop", (e) => {
+    const file = e.dataTransfer?.files?.[0];
+    if (file) uploadFile(file);
+  });
+
+  // =========================================================================
+  // PDF Preview, Direct Print, and DXF Export
+  // =========================================================================
+  async function requestPdfBlob(sheets, filename, download = false) {
+    const res = await fetch("/api/export/pdf", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        sheets,
+        colorMode: els.selectColorMode.value,
+        textScale: Number(els.selectTextScale.value) || 1.25,
+        lineBoost: Number(els.selectLineBoost.value) || 1.05,
+        showZones: els.chkZones.checked,
+        filename,
+        download,
+      }),
+    });
+    if (!res.ok) {
+      let msg = "PDF 생성 실패";
+      try {
+        const j = await res.json();
+        msg = j.error || msg;
+      } catch (_) {}
+      throw new Error(msg);
+    }
+    return await res.blob();
+  }
+
+  async function openPrintPreview(sheets, titleLabel, filename) {
+    if (!sheets.length) {
+      showToast("출력할 도곽이 없습니다. 먼저 도형을 클릭해 도곽을 만들어 주세요.");
+      return;
+    }
+    setLoading(true, `고해상도 벡터 도면 (${sheets.length}장) 생성 중...`);
+    try {
+      state.previewSheets = sheets;
+      state.previewFilename = filename;
+
+      if (state.backendMode === "local") {
+        const blob = await requestPdfBlob(sheets, filename, false);
+        if (state.previewBlobUrl) URL.revokeObjectURL(state.previewBlobUrl);
+        state.previewBlobUrl = URL.createObjectURL(blob);
+        els.pdfPreviewFrame.removeAttribute("srcdoc");
+        els.pdfPreviewFrame.src = state.previewBlobUrl;
+        els.printModalTitle.textContent = `${titleLabel} (${sheets.length}장 · 벡터 PDF)`;
+      } else {
+        // Pure-browser Netlify mode: 100% vector SVG multi-page print sheet!
+        const html = window.CadClientEngine.renderSheetsToVectorPrintHtml(
+          state.entitiesById,
+          sheets,
+          {
+            colorMode: els.selectColorMode.value,
+            textScale: Number(els.selectTextScale.value) || 1.25,
+            lineBoost: Number(els.selectLineBoost.value) || 1.05,
+            showZones: els.chkZones.checked,
+          }
+        );
+        if (state.previewBlobUrl) URL.revokeObjectURL(state.previewBlobUrl);
+        state.previewBlobUrl = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
+        els.pdfPreviewFrame.removeAttribute("src");
+        els.pdfPreviewFrame.srcdoc = html;
+        els.printModalTitle.textContent = `${titleLabel} (${sheets.length}장 · 벡터 인쇄/PDF 저장)`;
+      }
+      els.printModal.classList.remove("hidden");
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  function triggerBlobDownload(blobUrl, filename) {
+    const a = document.createElement("a");
+    a.href = blobUrl;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+
+  els.btnPrintCurrent.addEventListener("click", () => {
+    const s = getActiveSheet();
+    if (!s) return showToast("먼저 출력할 도곽을 선택해 주세요.");
+    openPrintPreview([s], `도면 출력 미리보기 — ${s.title}`, `${s.drawingNo}_${s.title}.pdf`);
+  });
+
+  els.btnExportCurrentPdf.addEventListener("click", () => els.btnPrintCurrent.click());
+
+  els.btnPrintAll.addEventListener("click", () => {
+    const target = state.sheets.filter((s) => s.selectedForPrint);
+    if (!target.length) return showToast("출력할 도곽이 없습니다.");
+    const stem = state.doc ? state.doc.stem : "도면";
+    openPrintPreview(target, `전체 일괄 출력 미리보기`, `${stem}_전체도곽_${state.today}.pdf`);
+  });
+
+  els.btnDownloadCurrentPdf.addEventListener("click", async () => {
+    const s = getActiveSheet();
+    if (!s) return;
+    if (state.backendMode !== "local") {
+      await openPrintPreview([s], `PDF 저장 — ${s.title}`, `${s.drawingNo}_${s.title}.pdf`);
+      showToast("인쇄 창에서 대상 프린터를 'PDF로 저장'으로 선택하시면 선명한 벡터 PDF로 저장됩니다!", 4200);
+      setTimeout(() => {
+        try { els.pdfPreviewFrame.contentWindow.focus(); els.pdfPreviewFrame.contentWindow.print(); } catch (_) {}
+      }, 300);
+      return;
+    }
+    setLoading(true, "PDF 파일 저장 준비 중...");
+    try {
+      const fname = `${s.drawingNo}_${s.title}.pdf`;
+      const blob = await requestPdfBlob([s], fname, true);
+      const url = URL.createObjectURL(blob);
+      triggerBlobDownload(url, fname);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      showToast(`PDF 저장 완료: ${fname}`);
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setLoading(false);
+    }
+  });
+
+  els.btnDownloadCurrentDxf.addEventListener("click", async () => {
+    const s = getActiveSheet();
+    if (!s) return;
+    setLoading(true, "도곽이 포함된 DXF 파일 생성 중...");
+    try {
+      let blob;
+      if (state.backendMode === "local") {
+        const res = await fetch("/api/export/dxf", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sheet: s }),
+        });
+        if (!res.ok) throw new Error("DXF 생성 실패");
+        blob = await res.blob();
+      } else {
+        blob = window.CadClientEngine.exportSheetToDxfInBrowser(state.entitiesById, s);
+      }
+      const url = URL.createObjectURL(blob);
+      triggerBlobDownload(url, `${s.drawingNo}_${s.title}_도곽.dxf`);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      showToast("정리된 DXF 저장 완료!");
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setLoading(false);
+    }
+  });
+
+  els.btnBrowserPrint.addEventListener("click", () => {
+    try {
+      els.pdfPreviewFrame.contentWindow.focus();
+      els.pdfPreviewFrame.contentWindow.print();
+    } catch (_) {
+      window.open(state.previewBlobUrl, "_blank");
+    }
+  });
+
+  els.btnWindowsDirectPrint.addEventListener("click", async () => {
+    if (!state.previewSheets.length) return;
+    try {
+      const res = await fetch("/api/print/windows", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          sheets: state.previewSheets,
+          colorMode: els.selectColorMode.value,
+          textScale: Number(els.selectTextScale.value) || 1.25,
+          lineBoost: Number(els.selectLineBoost.value) || 1.05,
+          showZones: els.chkZones.checked,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "직접 출력 실패");
+      showToast(data.message);
+    } catch (err) {
+      alert(err.message);
+    }
+  });
+
+  els.btnModalDownloadPdf.addEventListener("click", () => {
+    if (state.backendMode !== "local") {
+      showToast("인쇄 대화상자에서 'PDF로 저장'을 선택하면 고해상도 벡터 PDF로 저장됩니다!", 4000);
+      try { els.pdfPreviewFrame.contentWindow.focus(); els.pdfPreviewFrame.contentWindow.print(); } catch (_) {}
+      return;
+    }
+    if (state.previewBlobUrl) {
+      triggerBlobDownload(state.previewBlobUrl, state.previewFilename);
+      showToast(`PDF 다운로드 완료: ${state.previewFilename}`);
+    }
+  });
+
+  // =========================================================================
+  // Modals & ODA Settings
+  // =========================================================================
+  document.querySelectorAll("[data-close]").forEach((el) => {
+    el.addEventListener("click", () => {
+      $(el.dataset.close).classList.add("hidden");
+    });
+  });
+
+  els.btnSettings.addEventListener("click", () => {
+    els.odaSaveMsg.textContent = "";
+    els.settingsModal.classList.remove("hidden");
+  });
+
+  els.btnSaveOda.addEventListener("click", async () => {
+    const res = await fetch("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ odaPath: els.inputOdaPath.value }),
+    });
+    const data = await res.json();
+    updateOdaBadge(data);
+    els.odaSaveMsg.textContent = data.odaDetected
+      ? "✅ ODAFileConverter 확인 완료! DWG 파일을 바로 불러올 수 있습니다."
+      : "⚠ 지정한 경로에서 ODAFileConverter.exe를 찾지 못했습니다.";
+  });
+
+  function updateOdaBadge(status) {
+    if (status.odaDetected) {
+      els.statusOda.textContent = "✓ ODA 감지됨 (DWG 직접 지원)";
+      els.statusOda.className = "oda-badge ok";
+    } else {
+      els.statusOda.textContent = "⚠ ODA 미설치 (DXF 전용 / 설정 필요)";
+      els.statusOda.className = "oda-badge warn";
+    }
+    els.inputOdaPath.value = status.odaPath || "";
+  }
+
+  function escapeHtml(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  // =========================================================================
+  // Init
+  // =========================================================================
+  async function init() {
+    resizeCanvas();
+    window.addEventListener("resize", resizeCanvas);
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 1500);
+      const res = await fetch("/api/status", { signal: ctrl.signal });
+      clearTimeout(timer);
+      const ct = res.headers.get("content-type") || "";
+      if (res.ok && ct.includes("application/json")) {
+        const status = await res.json();
+        state.backendMode = "local";
+        if (status.today) state.today = status.today;
+        updateOdaBadge(status);
+        return;
+      }
+    } catch (_) {}
+
+    // Pure-browser static mode (Netlify)
+    state.backendMode = "browser";
+    els.statusOda.textContent = "✓ 웹 독립 실행 모드 (DWG WASM · DXF 지원)";
+    els.statusOda.className = "oda-badge ok";
+    els.btnSettings.classList.add("hidden");
+    els.btnWindowsDirectPrint.classList.add("hidden");
+    els.btnBrowserPrint.textContent = "🖨 프린터 인쇄 / 벡터 PDF 저장";
+    els.btnModalDownloadPdf.textContent = "📄 PDF로 저장 (인쇄창)";
+  }
+
+  init();
+})();

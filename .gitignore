@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+_workspace_tmp/
+*.pdf
+*.dwg
+*.DWG
+*.dxf
+*.DXF
+node_modules/
+.DS_Store
+Thumbs.db
