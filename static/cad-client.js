@@ -1474,6 +1474,433 @@
   }
 
   // =========================================================================
+  // 5B. Real Pure-Vector PDF Generator via jsPDF (Exact ISO A3/A4 MediaBox!)
+  //     - All CAD lines, circles, arcs, borders, title-block grids = 100% PDF vectors
+  //     - Pure ASCII/Latin-1 dimensions (1420, Ø13, 60°) = 100% PDF vector text
+  //     - Korean notes & title-block Korean labels = crisp 305-DPI native Malgun Gothic stamps
+  // =========================================================================
+  function parseRgb(col) {
+    if (!col) return [0, 0, 0];
+    if (col.startsWith("#")) {
+      const h = col.slice(1);
+      if (h.length === 6) {
+        return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+      }
+    }
+    const m = col.match(/rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+    if (m) return [Number(m[1]), Number(m[2]), Number(m[3])];
+    return [0, 0, 0];
+  }
+
+  const LATIN1_ONLY_RE = /^[\x20-\x7E\xB0\xB1\xD8\xD7]+$/; // ASCII + ° ± Ø ×
+
+  function createKoreanTextStamper() {
+    const canCanvas = typeof document !== "undefined" && typeof document.createElement === "function";
+    const stampCanvas = canCanvas ? document.createElement("canvas") : null;
+    const sctx = stampCanvas ? stampCanvas.getContext("2d") : null;
+    const DPI_PX_PER_MM = 12; // ~305 DPI lossless PNG
+
+    return function drawTextPdf(doc, text, xMm, yMm, fontMm, opts = {}) {
+      const str = String(text || "");
+      if (!str.trim()) return;
+      const color = opts.color || "#000000";
+      const bold = !!opts.bold;
+      const align = opts.align || "left";       // "left" | "center"
+      const baseline = opts.baseline || "bottom"; // "bottom" | "middle" | "top"
+      const rotDeg = Number(opts.rotDeg) || 0;
+      const knockout = !!opts.knockout;
+      const maxWidthMm = opts.maxWidthMm || 0;
+      const [r, g, b] = parseRgb(color);
+
+      // Fast 100% vector path for ASCII / Latin-1 numbers & symbols (°, ±, Ø)
+      if (LATIN1_ONLY_RE.test(str) && !opts.forceKoreanFont) {
+        let pt = fontMm * 2.83465;
+        doc.setFont("helvetica", bold ? "bold" : "normal");
+        doc.setFontSize(pt);
+        let twMm = doc.getTextWidth(str);
+        if (maxWidthMm > 0 && twMm > maxWidthMm) {
+          pt = Math.max(4.5, pt * (maxWidthMm / twMm));
+          doc.setFontSize(pt);
+          twMm = doc.getTextWidth(str);
+        }
+        const hMm = pt / 2.83465;
+        let yBase = yMm;
+        if (baseline === "middle") yBase = yMm + hMm * 0.34;
+        else if (baseline === "top") yBase = yMm + hMm * 0.85;
+
+        if (knockout && Math.abs(rotDeg) < 0.5) {
+          const rx = align === "center" ? xMm - twMm * 0.5 - 0.35 : xMm - 0.35;
+          doc.setFillColor(255, 255, 255);
+          doc.rect(rx, yBase - hMm * 0.92, twMm + 0.7, hMm * 1.12, "F");
+        }
+        doc.setTextColor(r, g, b);
+        doc.text(str, xMm, yBase, { align, angle: rotDeg || undefined });
+        return;
+      }
+
+      // Korean / Unicode text -> crisp 305-DPI native Malgun Gothic lossless PNG stamp
+      if (!sctx) {
+        // Headless Node.js fallback (pure ASCII transliteration for test verification)
+        doc.setFont("helvetica", bold ? "bold" : "normal");
+        doc.setFontSize(Math.max(5, fontMm * 2.6));
+        doc.setTextColor(r, g, b);
+        doc.text(str.replace(/[^\x20-\x7E]/g, "?"), xMm, yMm, { align });
+        return;
+      }
+
+      const fontStack = '"Malgun Gothic", "맑은 고딕", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif';
+      let fsMm = fontMm;
+      let fsPx = Math.max(12, Math.round(fsMm * DPI_PX_PER_MM));
+      sctx.font = `${bold ? "700 " : "500 "}${fsPx}px ${fontStack}`;
+      let textWpx = sctx.measureText(str).width;
+      let textWmm = textWpx / DPI_PX_PER_MM;
+
+      if (maxWidthMm > 0 && textWmm > maxWidthMm) {
+        const ratio = maxWidthMm / textWmm;
+        fsMm = Math.max(1.4, fsMm * ratio);
+        fsPx = Math.max(10, Math.round(fsMm * DPI_PX_PER_MM));
+        sctx.font = `${bold ? "700 " : "500 "}${fsPx}px ${fontStack}`;
+        textWpx = sctx.measureText(str).width;
+        textWmm = textWpx / DPI_PX_PER_MM;
+      }
+
+      const padPx = Math.max(4, Math.round(fsPx * 0.16));
+      const cw = Math.max(4, Math.ceil(textWpx + padPx * 2));
+      const ch = Math.max(4, Math.ceil(fsPx * 1.32 + padPx * 2));
+      stampCanvas.width = cw;
+      stampCanvas.height = ch;
+
+      if (knockout) {
+        sctx.fillStyle = "#ffffff";
+        sctx.fillRect(0, 0, cw, ch);
+      } else {
+        sctx.clearRect(0, 0, cw, ch);
+      }
+      sctx.font = `${bold ? "700 " : "500 "}${fsPx}px ${fontStack}`;
+      sctx.fillStyle = color;
+      sctx.textAlign = "left";
+      sctx.textBaseline = "middle";
+      sctx.fillText(str, padPx, ch * 0.52);
+
+      const wMm = cw / DPI_PX_PER_MM;
+      const hMm = ch / DPI_PX_PER_MM;
+      let dx = align === "center" ? xMm - wMm * 0.5 : xMm - padPx / DPI_PX_PER_MM;
+      let dy = yMm;
+      if (baseline === "bottom") dy = yMm - hMm * 0.85;
+      else if (baseline === "middle") dy = yMm - hMm * 0.5;
+      else if (baseline === "top") dy = yMm;
+
+      const dataUrl = stampCanvas.toDataURL("image/png");
+      doc.addImage(dataUrl, "PNG", dx, dy, wMm, hMm, undefined, "FAST", rotDeg || 0);
+    };
+  }
+
+  function renderSheetsToVectorPdfBlob(entitiesById, sheets, opts = {}) {
+    const jsPDFCtor = (typeof window !== "undefined" && window.jspdf && window.jspdf.jsPDF)
+      || (opts.jsPDF);
+    if (!jsPDFCtor) {
+      throw new Error("PDF 엔진(jsPDF)이 로드되지 않았습니다.");
+    }
+
+    const colorMode = opts.colorMode || "clarity";
+    const showZones = opts.showZones !== false;
+    const textScale = Math.max(0.7, Math.min(Number(opts.textScale) || 1.25, 2.2));
+    const lineBoost = Math.max(0.7, Math.min(Number(opts.lineBoost) || 1.05, 1.8));
+    const total = sheets.length;
+    const drawText = createKoreanTextStamper();
+
+    let doc = null;
+
+    sheets.forEach((sheet, idx) => {
+      const sheetNum = idx + 1;
+      const paper = (sheet.paper || "A4").toUpperCase();
+      const orientation = sheet.orientation || "landscape";
+      const m = getLayoutMetrics(paper, orientation);
+      const isA3 = paper === "A3";
+      const pw = m.paperW, ph = m.paperH;
+      const sy = (cadMmY) => ph - cadMmY;
+
+      if (!doc) {
+        doc = new jsPDFCtor({
+          orientation,
+          unit: "mm",
+          format: paper.toLowerCase(),
+          compress: true,
+        });
+      } else {
+        doc.addPage(paper.toLowerCase(), orientation);
+      }
+
+      // Crisp white sheet background
+      doc.setFillColor(255, 255, 255);
+      doc.rect(0, 0, pw, ph, "F");
+
+      const ents = (sheet.entityIds || []).map((id) => entitiesById.get(id)).filter(Boolean);
+      const scale = Math.max(Number(sheet.scale) || 1, 1e-6);
+      let cx = 0, cy = 0;
+      if (ents.length) {
+        let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+        for (const e of ents) {
+          if (e.bbox[0] < minx) minx = e.bbox[0];
+          if (e.bbox[1] < miny) miny = e.bbox[1];
+          if (e.bbox[2] > maxx) maxx = e.bbox[2];
+          if (e.bbox[3] > maxy) maxy = e.bbox[3];
+        }
+        cx = (minx + maxx) * 0.5;
+        cy = (miny + maxy) * 0.5;
+      }
+
+      const targetCx = m.drawX + m.drawW * 0.5 + (Number(sheet.offsetX) || 0);
+      const targetCy = m.drawY + m.drawH * 0.5 + (Number(sheet.offsetY) || 0);
+      const toPdf = (wx, wy) => [
+        targetCx + (wx - cx) / scale,
+        ph - (targetCy + (wy - cy) / scale),
+      ];
+
+      // Clip drawing geometry strictly inside inner border
+      const ix = m.innerX, iyTop = sy(m.innerY + m.innerH), iw = m.innerW, ih = m.innerH;
+      doc.saveGraphicsState();
+      doc.rect(ix + 0.8, iyTop + 0.8, iw - 1.6, ih - 1.6, null);
+      doc.clip();
+      doc.discardPath();
+
+      const dimItems = [];
+      const dashItems = [];
+      const geomItems = [];
+      const textItems = [];
+
+      for (const e of ents) {
+        if (e.type === "text") {
+          textItems.push(e);
+        } else if (e.dashed) {
+          dashItems.push(e);
+        } else if ((e.role || "geometry") === "dim") {
+          dimItems.push(e);
+        } else {
+          geomItems.push(e);
+        }
+      }
+
+      const drawVectorGroup = (items, lwMm, dashed) => {
+        if (!items.length) return;
+        doc.setLineWidth(lwMm);
+        doc.setLineCap("round");
+        doc.setLineJoin("round");
+        if (doc.setLineDashPattern) {
+          doc.setLineDashPattern(dashed ? [1.8, 0.9] : [], 0);
+        }
+        let lastCol = null;
+
+        for (let i = 0; i < items.length; i++) {
+          const e = items[i];
+          const col = mapPrintColor(e.color || "#000000", colorMode, e.role || "geometry");
+          if (col !== lastCol) {
+            const [r, g, b] = parseRgb(col);
+            doc.setDrawColor(r, g, b);
+            doc.setFillColor(r, g, b);
+            lastCol = col;
+          }
+
+          if (e.type === "polyline" && e.pts && e.pts.length >= 2) {
+            const pts = e.pts;
+            let [px, py] = toPdf(pts[0][0], pts[0][1]);
+            for (let k = 1; k < pts.length; k++) {
+              const [nx, ny] = toPdf(pts[k][0], pts[k][1]);
+              doc.line(px, py, nx, ny);
+              px = nx;
+              py = ny;
+            }
+          } else if (e.type === "circle") {
+            const mr = e.r / scale;
+            if (mr > 0.04) {
+              const [xc, yc] = toPdf(e.x, e.y);
+              doc.circle(xc, yc, mr, "S");
+            }
+          }
+        }
+        if (dashed && doc.setLineDashPattern) doc.setLineDashPattern([], 0);
+      };
+
+      // Pure vector CAD strokes (exact ISO/KS line weights!)
+      drawVectorGroup(dimItems, 0.22 * lineBoost, false);
+      drawVectorGroup(dashItems, 0.24 * lineBoost, true);
+      drawVectorGroup(geomItems, 0.44 * lineBoost, false);
+
+      // Texts (vector ASCII/Latin-1 + 305-DPI Malgun Gothic Korean stamps)
+      for (const e of textItems) {
+        const rawT = normalizeCadText(e.text || "");
+        if (!rawT) continue;
+        const role = e.role || "note";
+        const col = mapPrintColor(e.color || "#000000", colorMode, role);
+        const [xt, yt] = toPdf(e.x, e.y);
+        const hMm = (e.height / scale) * textScale;
+        const minMm = role === "note"
+          ? (isA3 ? 2.5 : 2.15) * Math.min(textScale, 1.35)
+          : (isA3 ? 2.05 : 1.8) * Math.min(textScale, 1.3);
+        const fontMm = Math.min(Math.max(hMm * 0.95, minMm), 8.5);
+        const isBold = role === "note" || colorMode === "clarity";
+        const lns = rawT.split("\n");
+        lns.forEach((ln, li) => {
+          drawText(doc, ln, xt, yt + li * fontMm * 1.24, fontMm, {
+            color: col,
+            bold: isBold,
+            align: "left",
+            baseline: "bottom",
+            rotDeg: e.rotation || 0,
+            knockout: true,
+          });
+        });
+      }
+
+      doc.restoreGraphicsState();
+
+      // Sheet Borders & Zones (100% pure PDF vectors)
+      const isMono = colorMode === "mono";
+      const [br, bg, bb] = isMono ? [0, 0, 0] : [71, 85, 105];
+      doc.setDrawColor(0, 0, 0);
+      doc.setLineWidth(0.55);
+      doc.rect(ix, iyTop, iw, ih, "S");
+
+      doc.setDrawColor(br, bg, bb);
+      doc.setLineWidth(0.22);
+      doc.rect(ix - 2.2, iyTop - 2.2, iw + 4.4, ih + 4.4, "S");
+
+      if (showZones) {
+        const cols = iw > 320 ? 6 : 4;
+        const rows = ih > 250 ? 4 : 3;
+        doc.setLineWidth(0.2);
+        for (let c = 1; c < cols; c++) {
+          const x = ix + (iw * c) / cols;
+          doc.line(x, iyTop - 2.2, x, iyTop);
+          doc.line(x, iyTop + ih, x, iyTop + ih + 2.2);
+        }
+        for (let c = 0; c < cols; c++) {
+          drawText(doc, String(c + 1), ix + (iw * (c + 0.5)) / cols, iyTop - 1.1, 1.75, {
+            color: isMono ? "#000000" : "#475569", align: "center", baseline: "middle",
+          });
+        }
+        for (let r = 1; r < rows; r++) {
+          const y = iyTop + (ih * r) / rows;
+          doc.line(ix - 2.2, y, ix, y);
+          doc.line(ix + iw, y, ix + iw + 2.2, y);
+        }
+        for (let r = 0; r < rows; r++) {
+          drawText(doc, String.fromCharCode(65 + r), ix - 1.1, iyTop + (ih * (r + 0.5)) / rows, 1.75, {
+            color: isMono ? "#000000" : "#475569", align: "center", baseline: "middle",
+          });
+        }
+      }
+
+      // Bottom-Left Notes Box (주석 / 가공 특기사항)
+      const tbYTop = sy(m.innerY + m.tbH);
+      const th = m.tbH;
+      const tw = m.tbW;
+      const tx = ix + iw - tw;
+      const nw = Math.max(tx - ix, 0);
+
+      if (nw >= 35) {
+        const hdrH = isA3 ? 6.0 : 5.2;
+        doc.setFillColor(255, 255, 255);
+        doc.setDrawColor(0, 0, 0);
+        doc.setLineWidth(0.48);
+        doc.rect(ix, tbYTop, nw, th, "FD");
+
+        if (isMono) doc.setFillColor(255, 255, 255);
+        else doc.setFillColor(241, 245, 249);
+        doc.setLineWidth(0.30);
+        doc.rect(ix, tbYTop, nw, hdrH, "FD");
+
+        drawText(doc, "주석 / 가공 특기사항 (NOTES)", ix + 2.2, tbYTop + hdrH * 0.5, isA3 ? 2.5 : 2.15, {
+          color: "#000000", bold: true, align: "left", baseline: "middle", maxWidthMm: nw - 4.4,
+        });
+
+        const rawNotes = (sheet.notes || "").trim();
+        const noteLines = rawNotes
+          ? rawNotes.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+          : ["• 일반공차: ±0.2mm / 절곡각도: ±1°", "• 가공 후 버(Burr) 및 날카로운 모서리 제거"];
+        const nFs = noteLines.length <= 2
+          ? (isA3 ? 3.3 : 2.75)
+          : noteLines.length <= 4
+            ? (isA3 ? 2.7 : 2.25)
+            : (isA3 ? 2.1 : 1.8);
+        const step = Math.min((th - hdrH - 2.4) / Math.max(noteLines.length, 1), nFs * 1.6);
+        noteLines.slice(0, 7).forEach((ln, li) => {
+          const ny = tbYTop + hdrH + 1.8 + li * step;
+          const isWarn = !isMono && /마스킹|용접/.test(ln);
+          const isBold = /마스킹|용접|스탠드|버링|사발|사라/.test(ln);
+          drawText(doc, ln.slice(0, 64), ix + 2.4, ny, nFs, {
+            color: isWarn ? "#991b1b" : "#000000",
+            bold: isBold,
+            align: "left",
+            baseline: "top",
+            maxWidthMm: nw - 4.8,
+          });
+        });
+      }
+
+      // Bottom-Right 3-Row Sheet-Metal Title Block (100% pure PDF vector grid)
+      doc.setFillColor(255, 255, 255);
+      doc.setDrawColor(0, 0, 0);
+      doc.setLineWidth(0.50);
+      doc.rect(tx, tbYTop, tw, th, "FD");
+
+      const y1 = tbYTop + th * 0.38;
+      const y2 = tbYTop + th * 0.69;
+      const yBot = tbYTop + th;
+      doc.setLineWidth(0.32);
+      doc.line(tx, y1, tx + tw, y1);
+      doc.line(tx, y2, tx + tw, y2);
+
+      const t1 = tx + tw * 0.24, t2 = tx + tw * 0.74, t3 = tx + tw * 0.826, t4 = tx + tw * 0.913;
+      const m1 = tx + tw * 0.24, m2 = tx + tw * 0.42, m3 = tx + tw * 0.64;
+      const b1 = tx + tw * 0.30, b2 = tx + tw * 0.50, b3 = tx + tw * 0.66, b4 = tx + tw * 0.88;
+
+      doc.setLineWidth(0.28);
+      [t1, t2].forEach((x) => doc.line(x, tbYTop, x, y1));
+      [m1, m2, m3].forEach((x) => doc.line(x, y1, x, y2));
+      [b1, b2, b3, b4].forEach((x) => doc.line(x, y2, x, yBot));
+      doc.setLineWidth(0.20);
+      [t3, t4].forEach((x) => doc.line(x, tbYTop, x, y1));
+
+      const lblFs = isA3 ? 1.75 : 1.5;
+      const valFs = isA3 ? 2.9 : 2.45;
+      const ttlFs = isA3 ? 3.45 : 2.95;
+      const lblCol = isMono ? "#000000" : "#475569";
+
+      const cell = (x0, yTopC, x1, yBotC, label, val, fs = valFs, bold = false, col = "#000000") => {
+        const cw = x1 - x0;
+        const ch = yBotC - yTopC;
+        drawText(doc, label, x0 + 1.1, yTopC + 1.0, lblFs, {
+          color: lblCol, align: "left", baseline: "top", maxWidthMm: cw - 2.2,
+        });
+        drawText(doc, String(val || "-"), (x0 + x1) * 0.5, yTopC + ch * 0.68, fs, {
+          color: isMono ? "#000000" : col, bold, align: "center", baseline: "middle", maxWidthMm: cw - 2.2,
+        });
+      };
+
+      const orientKr = orientation === "landscape" ? "가로" : "세로";
+      cell(tx, tbYTop, t1, y1, "프로젝트", (sheet.project || "프로젝트").slice(0, 18), valFs - 0.15, true);
+      cell(t1, tbYTop, t2, y1, "도면명 / 품명 (TITLE)", (sheet.title || `도면 ${sheetNum}`).slice(0, 36), ttlFs, true);
+      cell(t2, tbYTop, t3, y1, "작성", sheet.author || "-", valFs - 0.35);
+      cell(t3, tbYTop, t4, y1, "검토", sheet.checker || "-", valFs - 0.35);
+      cell(t4, tbYTop, tx + tw, y1, "승인", sheet.approver || "-", valFs - 0.35);
+
+      cell(tx, y1, m1, y2, "재질 (MAT.)", sheet.material || "-", valFs, true, "#1d4ed8");
+      cell(m1, y1, m2, y2, "두께 (T)", sheet.thickness || "-", valFs, true, "#1d4ed8");
+      cell(m2, y1, m3, y2, "수량 (QTY)", sheet.quantity || "-", valFs - 0.1, true);
+      cell(m3, y1, tx + tw, y2, "표면처리 / 도장 (FINISH)", (sheet.finish || "-").slice(0, 20), valFs - 0.1, true, sheet.finish ? "#991b1b" : "#000000");
+
+      cell(tx, y2, b1, yBot, "도면번호 / 품번", (sheet.drawingNo || `DWG-00${sheetNum}`).slice(0, 24), valFs - 0.15, true);
+      cell(b1, y2, b2, yBot, "축척", sheet.scaleLabel || "NS", valFs - 0.2);
+      cell(b2, y2, b3, yBot, "용지", `${paper} ${orientKr}`, valFs - 0.2);
+      cell(b3, y2, b4, yBot, "출력날짜", sheet.printDate || new Date().toISOString().slice(0, 10), valFs - 0.15);
+      cell(b4, y2, tx + tw, yBot, "시트", `${sheetNum}/${total}`, valFs - 0.15, true);
+    });
+
+    return doc.output("blob");
+  }
+
+  // =========================================================================
   // 6. Pure-JS Cleaned DXF Exporter (No Server Needed!)
   // =========================================================================
   function exportSheetToDxfInBrowser(entitiesById, sheet) {
@@ -1544,6 +1971,7 @@
     createSampleDocumentInBrowser,
     autoDetectGroupsJS,
     renderSheetsToVectorPrintHtml,
+    renderSheetsToVectorPdfBlob,
     exportSheetToDxfInBrowser,
   };
 })();

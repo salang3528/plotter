@@ -79,9 +79,9 @@
       author: "",
       checker: "",
       approver: "",
-      colorMode: "mono",
+      colorMode: "clarity",
       textScale: "1.25",
-      lineBoost: "1.15",
+      lineBoost: "1.05",
       showZones: true,
     };
   }
@@ -1958,7 +1958,7 @@
     showToast(`전체 ${state.sheets.length}개 도곽에 공통 항목을 일괄 적용했습니다.`);
   });
 
-  els.selectColorMode.value = state.defaults.colorMode || "mono";
+  els.selectColorMode.value = state.defaults.colorMode || "clarity";
   els.selectTextScale.value = state.defaults.textScale || "1.25";
   els.selectLineBoost.value = state.defaults.lineBoost || "1.05";
   els.chkZones.checked = state.defaults.showZones !== false;
@@ -2283,8 +2283,9 @@
         els.pdfPreviewFrame.src = state.previewBlobUrl;
         els.printModalTitle.textContent = `${titleLabel} (${sheets.length}장 · 벡터 PDF)`;
       } else {
-        // Pure-browser Netlify mode: 100% vector SVG multi-page print sheet!
-        const html = window.CadClientEngine.renderSheetsToVectorPrintHtml(
+        // Pure-browser Netlify mode: generate a REAL ISO A3/A4 vector PDF blob via jsPDF!
+        await new Promise((r) => setTimeout(r, 20));
+        const pdfBlob = window.CadClientEngine.renderSheetsToVectorPdfBlob(
           state.entitiesById,
           sheets,
           {
@@ -2294,12 +2295,12 @@
             showZones: els.chkZones.checked,
           }
         );
-        state.previewHtml = html;
         if (state.previewBlobUrl) URL.revokeObjectURL(state.previewBlobUrl);
-        state.previewBlobUrl = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
-        els.pdfPreviewFrame.removeAttribute("src");
-        els.pdfPreviewFrame.srcdoc = html;
-        els.printModalTitle.textContent = `${titleLabel} (${sheets.length}장 · 선명 벡터 인쇄)`;
+        state.previewBlobUrl = URL.createObjectURL(pdfBlob);
+        state.previewHtml = null;
+        els.pdfPreviewFrame.removeAttribute("srcdoc");
+        els.pdfPreviewFrame.src = state.previewBlobUrl;
+        els.printModalTitle.textContent = `${titleLabel} (${sheets.length}장 · 벡터 PDF)`;
       }
       els.printModal.classList.remove("hidden");
     } catch (err) {
@@ -2347,18 +2348,21 @@
   els.btnDownloadCurrentPdf.addEventListener("click", async () => {
     const s = getActiveSheet();
     if (!s) return;
-    if (state.backendMode !== "local") {
-      await openPrintPreview([s], `PDF 저장 — ${s.title}`, `${s.drawingNo}_${s.title}.pdf`);
-      showToast("인쇄 창에서 대상 프린터를 'PDF로 저장'으로 선택하시면 선명한 벡터 PDF로 저장됩니다!", 4200);
-      setTimeout(() => {
-        try { els.pdfPreviewFrame.contentWindow.focus(); els.pdfPreviewFrame.contentWindow.print(); } catch (_) {}
-      }, 300);
-      return;
-    }
-    setLoading(true, "PDF 파일 저장 준비 중...");
+    setLoading(true, "벡터 PDF 파일 생성 중...");
     try {
       const fname = `${s.drawingNo}_${s.title}.pdf`;
-      const blob = await requestPdfBlob([s], fname, true);
+      let blob;
+      if (state.backendMode === "local") {
+        blob = await requestPdfBlob([s], fname, true);
+      } else {
+        await new Promise((r) => setTimeout(r, 20));
+        blob = window.CadClientEngine.renderSheetsToVectorPdfBlob(state.entitiesById, [s], {
+          colorMode: els.selectColorMode.value,
+          textScale: Number(els.selectTextScale.value) || 1.25,
+          lineBoost: Number(els.selectLineBoost.value) || 1.05,
+          showZones: els.chkZones.checked,
+        });
+      }
       const url = URL.createObjectURL(blob);
       triggerBlobDownload(url, fname);
       setTimeout(() => URL.revokeObjectURL(url), 5000);
@@ -2399,24 +2403,12 @@
   });
 
   function printVectorCleanly() {
-    if (state.backendMode !== "local" && state.previewHtml) {
-      // Opening in a dedicated clean top-level print window avoids iframe scaling/rasterization artifacts!
-      const w = window.open("", "_blank");
-      if (w) {
-        w.document.open();
-        w.document.write(state.previewHtml);
-        w.document.close();
-        w.focus();
-        setTimeout(() => {
-          try { w.print(); } catch (_) {}
-        }, 250);
+    if (state.previewBlobUrl) {
+      try {
+        els.pdfPreviewFrame.contentWindow.focus();
+        els.pdfPreviewFrame.contentWindow.print();
         return;
-      }
-    }
-    try {
-      els.pdfPreviewFrame.contentWindow.focus();
-      els.pdfPreviewFrame.contentWindow.print();
-    } catch (_) {
+      } catch (_) {}
       window.open(state.previewBlobUrl, "_blank");
     }
   }
@@ -2446,11 +2438,6 @@
   });
 
   els.btnModalDownloadPdf.addEventListener("click", () => {
-    if (state.backendMode !== "local") {
-      showToast("인쇄 대화상자에서 대상을 'PDF로 저장'으로 선택하시면 100% 벡터 PDF로 저장됩니다!", 4500);
-      printVectorCleanly();
-      return;
-    }
     if (state.previewBlobUrl) {
       triggerBlobDownload(state.previewBlobUrl, state.previewFilename);
       showToast(`PDF 다운로드 완료: ${state.previewFilename}`);
@@ -2526,12 +2513,12 @@
 
     // Pure-browser static mode (Netlify)
     state.backendMode = "browser";
-    els.statusOda.textContent = "✓ 웹 독립 실행 모드 (DWG WASM · DXF 지원)";
+    els.statusOda.textContent = "✓ 웹 독립 실행 모드 (DWG WASM · 벡터 PDF 지원)";
     els.statusOda.className = "oda-badge ok";
     els.btnSettings.classList.add("hidden");
     els.btnWindowsDirectPrint.classList.add("hidden");
-    els.btnBrowserPrint.textContent = "🖨 프린터 인쇄 / 벡터 PDF 저장";
-    els.btnModalDownloadPdf.textContent = "📄 PDF로 저장 (인쇄창)";
+    els.btnBrowserPrint.textContent = "🖨 프린터 인쇄";
+    els.btnModalDownloadPdf.textContent = "⬇ PDF 다운로드";
   }
 
   init();

@@ -331,8 +331,8 @@
             <div class="field">
               <label for="selectColorMode">출력 선명도 / 색상</label>
               <select id="selectColorMode">
-                <option value="mono">흑백 프린터 선명 출력 (100% 순수 검정 · 선 깨짐 방지)</option>
-                <option value="clarity">컬러 강조 (컬러 프린터/PDF · 형상 검정 · 치수 파랑 · 주석 빨강)</option>
+                <option value="clarity">컬러 강조 (잉크젯/컬러/PDF 권장 · 형상 검정 · 치수 파랑 · 주석 빨강)</option>
+                <option value="mono">흑백 순수 검정 (흑백 레이저 프린터 권장)</option>
                 <option value="darkened">컬러 (밝은 선 어둡게 자동 보정)</option>
                 <option value="original">원본 레이어 색상 유지</option>
               </select>
@@ -434,6 +434,7 @@
   <!-- Toast Notification -->
   <div id="toast" class="toast hidden"></div>
 
+  <script src="./vendor/jspdf/jspdf.umd.min.js"></script>
   <script src="./cad-client.js"></script>
   <script src="./app.js"></script>
 </body>
