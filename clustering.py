@@ -27,8 +27,8 @@ def get_paper_dims(paper: str = "A4", orientation: str = "landscape") -> tuple[f
 def get_layout_metrics(paper: str = "A4", orientation: str = "landscape") -> dict[str, float]:
     """Return maximized millimeter layout metrics with sleek compact title block."""
     pw, ph = get_paper_dims(paper, orientation)
-    margin = 6.0
-    left_margin = 9.0 if paper.upper() == "A3" else 7.5
+    margin = 8.0 if paper.upper() == "A3" else 7.0
+    left_margin = 10.0 if paper.upper() == "A3" else 8.5
     inner_x = left_margin
     inner_y = margin
     inner_w = pw - left_margin - margin

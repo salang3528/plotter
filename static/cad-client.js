@@ -1127,8 +1127,9 @@
     const [shortSide, longSide] = PAPER_MM[paper] || PAPER_MM.A4;
     const pw = orientation === "portrait" ? shortSide : longSide;
     const ph = orientation === "portrait" ? longSide : shortSide;
-    const margin = 6;
-    const leftMargin = paper === "A3" ? 9 : 7.5;
+    // Inkjet-safe margins (8mm on A3 / 7mm on A4 so outer frame stays well inside printer hardware margins)
+    const margin = paper === "A3" ? 8 : 7;
+    const leftMargin = paper === "A3" ? 10 : 8.5;
     const innerX = leftMargin;
     const innerY = margin;
     const innerW = pw - leftMargin - margin;
@@ -1189,15 +1190,32 @@
         +(ph - (targetCy + (wy - cy) / scale)).toFixed(2),
       ];
 
-      // Build batched SVG path strings by role/color for ultra-fast crisp vector output
-      const dimPaths = new Map();
-      const dashPaths = new Map();
-      const geomPaths = new Map();
+      // Chunk SVG paths to <=100 primitives per <path> so Windows GDI / Chrome Skia
+      // NEVER hits path-complexity rasterization or drops lines on dense 1,500+ entity A3 sheets!
+      const dimPaths = new Map();  // col -> string[]
+      const dashPaths = new Map(); // col -> string[]
+      const geomPaths = new Map(); // col -> string[]
       const textEls = [];
 
       function appendPath(map, col, d) {
-        const prev = map.get(col) || "";
-        map.set(col, prev + d);
+        let list = map.get(col);
+        if (!list) {
+          list = [];
+          map.set(col, list);
+        }
+        list.push(d);
+      }
+
+      function emitChunkedPaths(map, strokeWidth, dashAttr = "") {
+        const CHUNK = 100;
+        let out = "";
+        for (const [col, segs] of map) {
+          for (let i = 0; i < segs.length; i += CHUNK) {
+            const d = segs.slice(i, i + CHUNK).join("");
+            out += `<path d="${d}" stroke="${col}" stroke-width="${strokeWidth}"${dashAttr}/>`;
+          }
+        }
+        return out;
       }
 
       for (const e of ents) {
@@ -1259,11 +1277,11 @@
       let svgContent = `<defs><clipPath id="clip-${sheetNum}"><rect x="${m.innerX + 0.8}" y="${sy(m.innerY + m.innerH) + 0.8}" width="${m.innerW - 1.6}" height="${m.innerH - 1.6}"/></clipPath></defs>`;
       svgContent += `<rect x="0" y="0" width="${pw}" height="${ph}" fill="#ffffff"/>`;
 
-      // Geometry + dim + text inside clip path (shape-rendering=geometricPrecision keeps pure vector crispness)
+      // Geometry + dim + text inside clip path (chunked pure vectors for crisp A3/A4 printing)
       svgContent += `<g clip-path="url(#clip-${sheetNum})" fill="none" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">`;
-      for (const [col, d] of dimPaths) svgContent += `<path d="${d}" stroke="${col}" stroke-width="${swDim}"/>`;
-      for (const [col, d] of dashPaths) svgContent += `<path d="${d}" stroke="${col}" stroke-width="${swDash}" stroke-dasharray="2.0 1.0"/>`;
-      for (const [col, d] of geomPaths) svgContent += `<path d="${d}" stroke="${col}" stroke-width="${swGeom}"/>`;
+      svgContent += emitChunkedPaths(dimPaths, swDim);
+      svgContent += emitChunkedPaths(dashPaths, swDash, ` stroke-dasharray="2.0 1.0"`);
+      svgContent += emitChunkedPaths(geomPaths, swGeom);
       svgContent += textEls.join("");
       svgContent += `</g>`;
 
@@ -1376,8 +1394,13 @@
       svgContent += cell(b3, y2, b4, yBot, "출력날짜", sheet.printDate || new Date().toISOString().slice(0, 10), valFs - 0.15);
       svgContent += cell(b4, y2, tx + tw, yBot, "시트", `${sheetNum}/${total}`, valFs - 0.15, true);
 
-      return `<div class="sheet-page" style="width:${pw}mm;height:${ph}mm;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${pw} ${ph}" width="${pw}mm" height="${ph}mm">${svgContent}</svg></div>`;
+      const pageClass = `page-${paper.toLowerCase()}-${orientation}`;
+      return `<div class="sheet-page ${pageClass}" style="--pw:${pw}mm;--ph:${ph}mm;"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${pw} ${ph}" preserveAspectRatio="xMidYMid meet">${svgContent}</svg></div>`;
     });
+
+    // Use standard ISO paper keywords (A3/A4 + landscape/portrait) so Windows A3 printer drivers
+    // match the exact A3 paper tray instead of falling back to custom/shrunk bitmap scaling!
+    const defaultPageSize = `${first.paper || "A4"} ${first.orientation || "landscape"}`;
 
     return `<!DOCTYPE html>
 <html lang="ko">
@@ -1385,11 +1408,19 @@
 <meta charset="UTF-8" />
 <title>도곽 프로 벡터 도면 출력</title>
 <style>
-  @page { size: ${firstM.paperW}mm ${firstM.paperH}mm; margin: 0; }
+  @page { size: ${defaultPageSize}; margin: 0; }
+  @page a4-landscape { size: A4 landscape; margin: 0; }
+  @page a4-portrait  { size: A4 portrait;  margin: 0; }
+  @page a3-landscape { size: A3 landscape; margin: 0; }
+  @page a3-portrait  { size: A3 portrait;  margin: 0; }
   * { box-sizing: border-box; margin: 0; padding: 0; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   html, body {
     font-family: "Malgun Gothic", "맑은 고딕", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
   }
+  .page-a4-landscape { page: a4-landscape; }
+  .page-a4-portrait  { page: a4-portrait; }
+  .page-a3-landscape { page: a3-landscape; }
+  .page-a3-portrait  { page: a3-portrait; }
   @media screen {
     body {
       background: #334155;
@@ -1402,8 +1433,8 @@
     .sheet-page {
       background: #ffffff;
       box-shadow: 0 10px 30px rgba(0,0,0,0.45);
+      width: var(--pw);
       max-width: 100%;
-      height: auto !important;
     }
     .sheet-page svg {
       display: block;
@@ -1415,12 +1446,12 @@
   @media print {
     html, body {
       background: #ffffff;
-      width: auto;
-      height: auto;
       margin: 0;
       padding: 0;
     }
     .sheet-page {
+      width: 100vw;
+      height: 100vh;
       margin: 0;
       padding: 0;
       background: #ffffff;

@@ -220,8 +220,8 @@
 
   function getLayoutMetrics(paper = "A4", orientation = "landscape") {
     const [pw, ph] = getPaperDims(paper, orientation);
-    const margin = 6;
-    const leftMargin = paper === "A3" ? 9 : 7.5;
+    const margin = paper === "A3" ? 8 : 7;
+    const leftMargin = paper === "A3" ? 10 : 8.5;
     const innerX = leftMargin;
     const innerY = margin;
     const innerW = pw - leftMargin - margin;
