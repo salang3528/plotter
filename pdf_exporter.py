@@ -103,9 +103,9 @@ def _draw_title_block(
     nw = max(tx - ix, 0.0)
 
     is_a3 = m["paperW"] > 350 or m["paperH"] > 350
-    lbl_sz = 4.9 if is_a3 else 4.4
-    val_sz = 7.4 if is_a3 else 6.4
-    title_sz = 8.8 if is_a3 else 7.6
+    lbl_sz = 5.2 if is_a3 else 4.6
+    val_sz = 8.4 if is_a3 else 7.3
+    title_sz = 10.2 if is_a3 else 8.8
 
     # =========================================================================
     # 1. Bottom-Left Notes Box: 주석 / 가공 특기사항 (NOTES)
@@ -132,12 +132,19 @@ def _draw_title_block(
         else:
             notes_lines = [ln.strip() for ln in notes_raw.splitlines() if ln.strip()]
 
-        # Adapt font size smoothly if user writes many lines
+        # Adapt font size generously when there are only 1-3 note lines so the box looks balanced
         n_lines = len(notes_lines)
-        avail_h = th - hdr_h - 2.0
-        note_pt = (6.8 if is_a3 else 5.8) if n_lines <= 4 else ((5.9 if is_a3 else 5.1) if n_lines <= 6 else 4.8)
-        line_step = min(avail_h / max(n_lines, 1), 4.6 if is_a3 else 3.9)
-        y_start = iy + th - hdr_h - 1.6
+        avail_h = th - hdr_h - 2.2
+        if n_lines <= 2:
+            note_pt = 9.4 if is_a3 else 8.0
+        elif n_lines <= 4:
+            note_pt = 7.8 if is_a3 else 6.7
+        elif n_lines <= 6:
+            note_pt = 6.4 if is_a3 else 5.5
+        else:
+            note_pt = 5.2 if is_a3 else 4.6
+        line_step = min(avail_h / max(n_lines, 1), 6.2 if n_lines <= 2 else (4.8 if is_a3 else 4.1))
+        y_start = iy + th - hdr_h - 1.8
 
         for i, ln in enumerate(notes_lines[:8]):
             y_pos = y_start - i * line_step

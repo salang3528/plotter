@@ -1291,22 +1291,26 @@
       const nw = Math.max(tx - ix, 0);
 
       if (nw >= 35) {
-        const hdrH = isA3 ? 5.4 : 4.8;
+        const hdrH = isA3 ? 6.0 : 5.2;
         svgContent += `<rect x="${ix}" y="${tbYTop}" width="${nw}" height="${th}" fill="#ffffff" stroke="#000000" stroke-width="0.42"/>`;
         svgContent += `<rect x="${ix}" y="${tbYTop}" width="${nw}" height="${hdrH}" fill="#f1f5f9" stroke="#000000" stroke-width="0.26"/>`;
-        svgContent += `<text x="${ix + 2}" y="${tbYTop + hdrH * 0.68}" font-size="${isA3 ? 2.2 : 1.95}" font-weight="700" fill="#0f172a">주석 / 가공 특기사항 (NOTES)</text>`;
+        svgContent += `<text x="${ix + 2.2}" y="${tbYTop + hdrH * 0.70}" font-size="${isA3 ? 2.6 : 2.25}" font-weight="700" fill="#0f172a">주석 / 가공 특기사항 (NOTES)</text>`;
 
         const rawNotes = (sheet.notes || "").trim();
         const noteLines = rawNotes
           ? rawNotes.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
           : ["• 일반공차: ±0.2mm / 절곡각도: ±1°", "• 가공 후 버(Burr) 및 날카로운 모서리 제거"];
-        const nFs = noteLines.length <= 4 ? (isA3 ? 2.35 : 2.0) : (isA3 ? 1.95 : 1.7);
-        const step = Math.min((th - hdrH - 2) / Math.max(noteLines.length, 1), isA3 ? 4.4 : 3.8);
+        const nFs = noteLines.length <= 2
+          ? (isA3 ? 3.5 : 2.9)
+          : noteLines.length <= 4
+            ? (isA3 ? 2.85 : 2.4)
+            : (isA3 ? 2.2 : 1.9);
+        const step = Math.min((th - hdrH - 2.4) / Math.max(noteLines.length, 1), nFs * 1.65);
         noteLines.slice(0, 7).forEach((ln, li) => {
-          const ny = tbYTop + hdrH + 1.8 + li * step + nFs * 0.8;
+          const ny = tbYTop + hdrH + 2.0 + li * step + nFs * 0.85;
           const isWarn = /마스킹|용접/.test(ln);
-          const isBold = /마스킹|용접|스탠드|버링/.test(ln);
-          svgContent += `<text x="${ix + 2.2}" y="${ny.toFixed(2)}" font-size="${nFs}" font-weight="${isBold ? 700 : 400}" fill="${isWarn ? "#991b1b" : "#0f172a"}">${escXml(ln.slice(0, 68))}</text>`;
+          const isBold = /마스킹|용접|스탠드|버링|사발|사라/.test(ln);
+          svgContent += `<text x="${ix + 2.4}" y="${ny.toFixed(2)}" font-size="${nFs}" font-weight="${isBold ? 700 : 500}" fill="${isWarn ? "#991b1b" : "#0f172a"}">${escXml(ln.slice(0, 62))}</text>`;
         });
       }
 
@@ -1326,9 +1330,9 @@
       [m1, m2, m3].forEach((x) => { svgContent += `<line x1="${x}" y1="${y1}" x2="${x}" y2="${y2}" stroke="#000000" stroke-width="0.26"/>`; });
       [b1, b2, b3, b4].forEach((x) => { svgContent += `<line x1="${x}" y1="${y2}" x2="${x}" y2="${yBot}" stroke="#000000" stroke-width="0.26"/>`; });
 
-      const lblFs = isA3 ? 1.7 : 1.5;
-      const valFs = isA3 ? 2.55 : 2.2;
-      const ttlFs = isA3 ? 3.05 : 2.6;
+      const lblFs = isA3 ? 1.8 : 1.55;
+      const valFs = isA3 ? 3.05 : 2.6;
+      const ttlFs = isA3 ? 3.65 : 3.15;
 
       function cell(x0, yTopC, x1, yBotC, label, val, fs = valFs, bold = false, col = "#000000") {
         const cxC = ((x0 + x1) * 0.5).toFixed(2);

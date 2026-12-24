@@ -1094,29 +1094,74 @@
     targetCtx.lineWidth = isActive ? 1.5 : 0.9;
     targetCtx.strokeRect(iLeft, iTop, iRight - iLeft, iBot - iTop);
 
-    // Bottom-Left Notes Box (주석란) live preview
+    // Bottom-Left Notes Box (주석란) live preview — proportionally scaled to box height
     const [nLeft, nTop] = mmToScreen(m.innerX, m.innerY + m.tbH);
     const [nRight, nBot] = mmToScreen(m.innerX + (m.notesW || 0), m.innerY);
     const nwPx = nRight - nLeft;
     const thPx = nBot - nTop;
 
-    if (nwPx > 30 && thPx > 12) {
-      targetCtx.fillStyle = state.darkBg ? "rgba(15, 23, 42, 0.86)" : "rgba(255, 255, 255, 0.92)";
+    const fitText = (text, maxW, maxFs, minFs, weight = "600") => {
+      let fs = maxFs;
+      targetCtx.font = `${weight} ${fs}px "Malgun Gothic", sans-serif`;
+      const tw = targetCtx.measureText(text).width;
+      if (tw > maxW && tw > 0) {
+        fs = Math.max(minFs, fs * (maxW / tw));
+        targetCtx.font = `${weight} ${fs}px "Malgun Gothic", sans-serif`;
+      }
+      return fs;
+    };
+
+    if (nwPx > 36 && thPx > 14) {
+      const hdrH = thPx * 0.22;
+      targetCtx.fillStyle = state.darkBg ? "rgba(15, 23, 42, 0.9)" : "rgba(255, 255, 255, 0.94)";
       targetCtx.fillRect(nLeft, nTop, nwPx, thPx);
+
+      // Header strip
+      targetCtx.fillStyle = state.darkBg ? "rgba(51, 65, 85, 0.55)" : "rgba(241, 245, 249, 0.95)";
+      targetCtx.fillRect(nLeft, nTop, nwPx, hdrH);
+
       targetCtx.strokeStyle = isActive ? "#38bdf8" : "#94a3b8";
       targetCtx.lineWidth = isActive ? 1.2 : 0.85;
       targetCtx.strokeRect(nLeft, nTop, nwPx, thPx);
+      targetCtx.beginPath();
+      targetCtx.moveTo(nLeft, nTop + hdrH);
+      targetCtx.lineTo(nRight, nTop + hdrH);
+      targetCtx.stroke();
 
-      const fsNote = Math.max(6, Math.min(9.5, thPx * 0.22));
-      targetCtx.fillStyle = state.darkBg ? "#cbd5e1" : "#1e293b";
-      targetCtx.font = `700 ${fsNote}px "Malgun Gothic", sans-serif`;
+      const padX = Math.max(5, nwPx * 0.025);
+      const fsHdr = Math.max(7, Math.min(18, hdrH * 0.58));
+      targetCtx.fillStyle = state.darkBg ? "#e2e8f0" : "#0f172a";
+      targetCtx.font = `700 ${fsHdr}px "Malgun Gothic", sans-serif`;
       targetCtx.textAlign = "left";
+      targetCtx.textBaseline = "middle";
+      targetCtx.fillText("주석 / 가공 특기사항 (NOTES)", nLeft + padX, nTop + hdrH * 0.52);
+
+      const nLines = (sheet.notes || "• 일반공차: ±0.2mm / 절곡각도: ±1°\n• 가공 후 버(Burr) 제거")
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .slice(0, 6);
+
+      const bodyH = thPx - hdrH;
+      const bodyPadY = Math.max(4, bodyH * 0.08);
+      const usableH = Math.max(bodyH - bodyPadY * 2, 10);
+      const targetFs = nLines.length <= 2
+        ? bodyH * 0.24
+        : nLines.length <= 4
+          ? bodyH * 0.18
+          : bodyH * 0.14;
+      const fsNote = Math.max(7, Math.min(22, targetFs));
+      const lineStep = Math.min(usableH / Math.max(nLines.length, 1), fsNote * 1.48);
+
       targetCtx.textBaseline = "top";
-      targetCtx.fillText("주석 / 특기사항 (NOTES)", nLeft + 4, nTop + 3);
-      const nLines = (sheet.notes || "• 일반공차 ±0.2mm / 버 제거").split(/\r?\n/).filter(Boolean).slice(0, 3);
-      targetCtx.font = `${Math.max(5.5, fsNote - 0.8)}px "Malgun Gothic", sans-serif`;
       nLines.forEach((ln, idx) => {
-        targetCtx.fillText(ln.slice(0, 34), nLeft + 4, nTop + 4 + (idx + 1) * (fsNote + 2));
+        const isWarn = /마스킹|용접/.test(ln);
+        const isBold = /마스킹|용접|스탠드|버링|사발|사라/.test(ln);
+        targetCtx.fillStyle = isWarn
+          ? (state.darkBg ? "#fca5a5" : "#991b1b")
+          : (state.darkBg ? "#f1f5f9" : "#0f172a");
+        fitText(ln, nwPx - padX * 2, fsNote, 6.5, isBold ? "700" : "500");
+        targetCtx.fillText(ln, nLeft + padX, nTop + hdrH + bodyPadY + idx * lineStep);
       });
     }
 
@@ -1126,49 +1171,80 @@
     const [tRight, tBot] = mmToScreen(txMm + m.tbW, tyMm);
     const twPx = tRight - tLeft;
 
-    targetCtx.fillStyle = state.darkBg ? "rgba(15, 23, 42, 0.9)" : "rgba(255, 255, 255, 0.94)";
+    targetCtx.fillStyle = state.darkBg ? "rgba(15, 23, 42, 0.92)" : "rgba(255, 255, 255, 0.95)";
     targetCtx.fillRect(tLeft, tTop, twPx, thPx);
     targetCtx.strokeStyle = isActive ? "#38bdf8" : "#94a3b8";
     targetCtx.lineWidth = isActive ? 1.3 : 0.9;
     targetCtx.strokeRect(tLeft, tTop, twPx, thPx);
 
-    if (twPx > 55 && thPx > 16) {
+    if (twPx > 60 && thPx > 18) {
       const y1 = tTop + thPx * 0.38;
       const y2 = tTop + thPx * 0.69;
+      const r1H = y1 - tTop;
+      const r2H = y2 - y1;
+      const r3H = tBot - y2;
+
+      const xT1 = tLeft + twPx * 0.24;
+      const xM1 = tLeft + twPx * 0.24;
+      const xM2 = tLeft + twPx * 0.42;
+      const xM3 = tLeft + twPx * 0.64;
+      const xB1 = tLeft + twPx * 0.30;
+      const xB2 = tLeft + twPx * 0.50;
+
       targetCtx.beginPath();
       targetCtx.moveTo(tLeft, y1); targetCtx.lineTo(tRight, y1);
       targetCtx.moveTo(tLeft, y2); targetCtx.lineTo(tRight, y2);
-      targetCtx.moveTo(tLeft + twPx * 0.24, tTop); targetCtx.lineTo(tLeft + twPx * 0.24, y2);
-      targetCtx.moveTo(tLeft + twPx * 0.42, y1); targetCtx.lineTo(tLeft + twPx * 0.42, y2);
-      targetCtx.moveTo(tLeft + twPx * 0.64, y1); targetCtx.lineTo(tLeft + twPx * 0.64, y2);
-      targetCtx.moveTo(tLeft + twPx * 0.30, y2); targetCtx.lineTo(tLeft + twPx * 0.30, tBot);
-      targetCtx.moveTo(tLeft + twPx * 0.50, y2); targetCtx.lineTo(tLeft + twPx * 0.50, tBot);
+      targetCtx.moveTo(xT1, tTop); targetCtx.lineTo(xT1, y2);
+      targetCtx.moveTo(xM2, y1); targetCtx.lineTo(xM2, y2);
+      targetCtx.moveTo(xM3, y1); targetCtx.lineTo(xM3, y2);
+      targetCtx.moveTo(xB1, y2); targetCtx.lineTo(xB1, tBot);
+      targetCtx.moveTo(xB2, y2); targetCtx.lineTo(xB2, tBot);
       targetCtx.stroke();
 
-      const fsMain = Math.max(6.5, Math.min(11.5, thPx * 0.24));
-      const fsSub = Math.max(5.5, Math.min(9.0, thPx * 0.19));
-      targetCtx.fillStyle = state.darkBg ? "#f1f5f9" : "#0f172a";
-      targetCtx.textAlign = "left";
-      targetCtx.textBaseline = "middle";
+      const showLabels = thPx >= 52;
+      const fsLbl = Math.max(6.5, Math.min(12, r2H * 0.26));
+      const fsTitleMax = Math.max(8, Math.min(26, r1H * (showLabels ? 0.44 : 0.54)));
+      const fsValMax = Math.max(7.5, Math.min(20, r2H * (showLabels ? 0.42 : 0.52)));
 
-      const r1Y = tTop + (y1 - tTop) * 0.52;
-      const r2Y = y1 + (y2 - y1) * 0.52;
-      const r3Y = y2 + (tBot - y2) * 0.52;
-      targetCtx.font = `600 ${fsSub}px "Malgun Gothic", sans-serif`;
-      targetCtx.fillText((sheet.project || "프로젝트").slice(0, 12), tLeft + 4, r1Y);
-      targetCtx.font = `700 ${fsMain}px "Malgun Gothic", sans-serif`;
-      targetCtx.fillText((sheet.title || "도면").slice(0, 24), tLeft + twPx * 0.25, r1Y);
+      const drawCell = (x0, yTopC, x1, yBotC, label, val, maxFs, weight, col) => {
+        const cw = x1 - x0;
+        const ch = yBotC - yTopC;
+        const pad = Math.max(4, cw * 0.04);
+        if (showLabels && label) {
+          targetCtx.fillStyle = state.darkBg ? "#94a3b8" : "#64748b";
+          targetCtx.font = `500 ${fsLbl}px "Malgun Gothic", sans-serif`;
+          targetCtx.textAlign = "left";
+          targetCtx.textBaseline = "top";
+          targetCtx.fillText(label, x0 + pad, yTopC + Math.max(2, ch * 0.08));
+        }
+        const txt = String(val || "-");
+        targetCtx.fillStyle = col;
+        fitText(txt, Math.max(cw - pad * 2, 12), maxFs, 6.5, weight);
+        targetCtx.textAlign = "center";
+        targetCtx.textBaseline = "middle";
+        const vy = showLabels ? yTopC + ch * 0.64 : yTopC + ch * 0.52;
+        targetCtx.fillText(txt, (x0 + x1) * 0.5, vy);
+      };
 
-      targetCtx.font = `600 ${fsSub}px "Malgun Gothic", sans-serif`;
-      targetCtx.fillText(`재질: ${sheet.material || "-"}`, tLeft + 4, r2Y);
-      targetCtx.fillText(sheet.thickness || "-", tLeft + twPx * 0.26, r2Y);
-      targetCtx.fillText(sheet.quantity || "-", tLeft + twPx * 0.44, r2Y);
-      targetCtx.fillText((sheet.finish || "-").slice(0, 14), tLeft + twPx * 0.66, r2Y);
+      const mainCol = state.darkBg ? "#f8fafc" : "#0f172a";
+      const matCol = state.darkBg ? "#7dd3fc" : "#1d4ed8";
+      const finCol = sheet.finish ? (state.darkBg ? "#fca5a5" : "#991b1b") : mainCol;
 
-      targetCtx.font = `${fsSub}px "Malgun Gothic", sans-serif`;
-      targetCtx.fillText((sheet.drawingNo || `DWG-00${sheetIdx}`).slice(0, 16), tLeft + 4, r3Y);
-      targetCtx.fillText(sheet.scaleLabel || "NS", tLeft + twPx * 0.32, r3Y);
-      targetCtx.fillText(`${sheet.paper} · ${sheet.printDate || state.today}`, tLeft + twPx * 0.52, r3Y);
+      // Row 1: Project | Drawing Title
+      drawCell(tLeft, tTop, xT1, y1, "프로젝트", sheet.project || "프로젝트", fsValMax, "600", mainCol);
+      drawCell(xT1, tTop, tRight, y1, "도면명 / 품명", sheet.title || "도면", fsTitleMax, "700", mainCol);
+
+      // Row 2: Material | Thickness | Quantity | Finish
+      drawCell(tLeft, y1, xM1, y2, "재질", sheet.material || "-", fsValMax, "700", matCol);
+      drawCell(xM1, y1, xM2, y2, "두께", sheet.thickness || "-", fsValMax, "700", matCol);
+      drawCell(xM2, y1, xM3, y2, "수량", sheet.quantity || "-", fsValMax, "600", mainCol);
+      drawCell(xM3, y1, tRight, y2, "표면처리 / 도장", sheet.finish || "-", fsValMax, "700", finCol);
+
+      // Row 3: Dwg No | Scale | Paper · Date
+      const orientKr = sheet.orientation === "landscape" ? "가로" : "세로";
+      drawCell(tLeft, y2, xB1, tBot, "도면번호", sheet.drawingNo || `DWG-00${sheetIdx}`, fsValMax, "700", mainCol);
+      drawCell(xB1, y2, xB2, tBot, "축척", sheet.scaleLabel || "NS", fsValMax * 0.92, "600", mainCol);
+      drawCell(xB2, y2, tRight, tBot, "용지 · 출력날짜", `${sheet.paper} ${orientKr} · ${sheet.printDate || state.today}`, fsValMax * 0.92, "600", mainCol);
     }
 
     const tagText = `#${sheetIdx} ${sheet.title}  [${sheet.paper} ${sheet.orientation === "landscape" ? "가로" : "세로"} · ${sheet.scaleLabel}]`;
