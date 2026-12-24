@@ -1494,25 +1494,51 @@
 
   const LATIN1_ONLY_RE = /^[\x20-\x7E\xB0\xB1\xD8\xD7]+$/; // ASCII + ° ± Ø ×
 
+  function clipSegmentToRect(x1, y1, x2, y2, xmin, ymin, xmax, ymax) {
+    // Liang-Barsky exact 2D line clipping -> avoids PDF clip() paths that trigger GDI rasterization on A3!
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    let t0 = 0.0;
+    let t1 = 1.0;
+    const p = [-dx, dx, -dy, dy];
+    const q = [x1 - xmin, xmax - x1, y1 - ymin, ymax - y1];
+    for (let i = 0; i < 4; i++) {
+      if (Math.abs(p[i]) < 1e-9) {
+        if (q[i] < 0) return null;
+      } else {
+        const t = q[i] / p[i];
+        if (p[i] < 0) {
+          if (t > t1) return null;
+          if (t > t0) t0 = t;
+        } else {
+          if (t < t0) return null;
+          if (t < t1) t1 = t;
+        }
+      }
+    }
+    return [x1 + t0 * dx, y1 + t0 * dy, x1 + t1 * dx, y1 + t1 * dy];
+  }
+
   function createKoreanTextStamper() {
     const canCanvas = typeof document !== "undefined" && typeof document.createElement === "function";
     const stampCanvas = canCanvas ? document.createElement("canvas") : null;
     const sctx = stampCanvas ? stampCanvas.getContext("2d") : null;
-    const DPI_PX_PER_MM = 12; // ~305 DPI lossless PNG
+    const DPI_PX_PER_MM = 16; // ~406 DPI crisp opaque RGB JPEG (ZERO alpha / ZERO /SMask!)
 
     return function drawTextPdf(doc, text, xMm, yMm, fontMm, opts = {}) {
       const str = String(text || "");
       if (!str.trim()) return;
       const color = opts.color || "#000000";
+      const bgFill = opts.bgColor || "#ffffff";
       const bold = !!opts.bold;
-      const align = opts.align || "left";       // "left" | "center"
-      const baseline = opts.baseline || "bottom"; // "bottom" | "middle" | "top"
+      const align = opts.align || "left";
+      const baseline = opts.baseline || "bottom";
       const rotDeg = Number(opts.rotDeg) || 0;
       const knockout = !!opts.knockout;
       const maxWidthMm = opts.maxWidthMm || 0;
       const [r, g, b] = parseRgb(color);
 
-      // Fast 100% vector path for ASCII / Latin-1 numbers & symbols (°, ±, Ø)
+      // Fast 100% pure PDF vector path for ASCII / Latin-1 numbers & symbols (°, ±, Ø)
       if (LATIN1_ONLY_RE.test(str) && !opts.forceKoreanFont) {
         let pt = fontMm * 2.83465;
         doc.setFont("helvetica", bold ? "bold" : "normal");
@@ -1538,9 +1564,9 @@
         return;
       }
 
-      // Korean / Unicode text -> crisp 305-DPI native Malgun Gothic lossless PNG stamp
+      // Korean / Unicode text -> 406-DPI 100% OPAQUE RGB JPEG (NO alpha / NO /SMask transparency!)
+      // Eliminates Chrome PDFium / Windows GDI A3 transparency-flattening fallback completely!
       if (!sctx) {
-        // Headless Node.js fallback (pure ASCII transliteration for test verification)
         doc.setFont("helvetica", bold ? "bold" : "normal");
         doc.setFontSize(Math.max(5, fontMm * 2.6));
         doc.setTextColor(r, g, b);
@@ -1550,7 +1576,7 @@
 
       const fontStack = '"Malgun Gothic", "맑은 고딕", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif';
       let fsMm = fontMm;
-      let fsPx = Math.max(12, Math.round(fsMm * DPI_PX_PER_MM));
+      let fsPx = Math.max(14, Math.round(fsMm * DPI_PX_PER_MM));
       sctx.font = `${bold ? "700 " : "500 "}${fsPx}px ${fontStack}`;
       let textWpx = sctx.measureText(str).width;
       let textWmm = textWpx / DPI_PX_PER_MM;
@@ -1558,24 +1584,21 @@
       if (maxWidthMm > 0 && textWmm > maxWidthMm) {
         const ratio = maxWidthMm / textWmm;
         fsMm = Math.max(1.4, fsMm * ratio);
-        fsPx = Math.max(10, Math.round(fsMm * DPI_PX_PER_MM));
+        fsPx = Math.max(12, Math.round(fsMm * DPI_PX_PER_MM));
         sctx.font = `${bold ? "700 " : "500 "}${fsPx}px ${fontStack}`;
         textWpx = sctx.measureText(str).width;
         textWmm = textWpx / DPI_PX_PER_MM;
       }
 
-      const padPx = Math.max(4, Math.round(fsPx * 0.16));
-      const cw = Math.max(4, Math.ceil(textWpx + padPx * 2));
-      const ch = Math.max(4, Math.ceil(fsPx * 1.32 + padPx * 2));
+      const padPx = Math.max(4, Math.round(fsPx * 0.14));
+      const cw = Math.max(8, Math.ceil(textWpx + padPx * 2));
+      const ch = Math.max(8, Math.ceil(fsPx * 1.28 + padPx * 2));
       stampCanvas.width = cw;
       stampCanvas.height = ch;
 
-      if (knockout) {
-        sctx.fillStyle = "#ffffff";
-        sctx.fillRect(0, 0, cw, ch);
-      } else {
-        sctx.clearRect(0, 0, cw, ch);
-      }
+      // Always paint 100% opaque solid background so JPEG has ZERO transparency mask!
+      sctx.fillStyle = bgFill;
+      sctx.fillRect(0, 0, cw, ch);
       sctx.font = `${bold ? "700 " : "500 "}${fsPx}px ${fontStack}`;
       sctx.fillStyle = color;
       sctx.textAlign = "left";
@@ -1590,8 +1613,8 @@
       else if (baseline === "middle") dy = yMm - hMm * 0.5;
       else if (baseline === "top") dy = yMm;
 
-      const dataUrl = stampCanvas.toDataURL("image/png");
-      doc.addImage(dataUrl, "PNG", dx, dy, wMm, hMm, undefined, "FAST", rotDeg || 0);
+      const dataUrl = stampCanvas.toDataURL("image/jpeg", 0.98);
+      doc.addImage(dataUrl, "JPEG", dx, dy, wMm, hMm, undefined, "NONE", rotDeg || 0);
     };
   }
 
@@ -1657,12 +1680,9 @@
         ph - (targetCy + (wy - cy) / scale),
       ];
 
-      // Clip drawing geometry strictly inside inner border
+      // Mathematical inner-border bounds (no PDF clip() operator needed -> 100% pure GDI vector path!)
       const ix = m.innerX, iyTop = sy(m.innerY + m.innerH), iw = m.innerW, ih = m.innerH;
-      doc.saveGraphicsState();
-      doc.rect(ix + 0.8, iyTop + 0.8, iw - 1.6, ih - 1.6, null);
-      doc.clip();
-      doc.discardPath();
+      const cMinX = ix + 0.8, cMinY = iyTop + 0.8, cMaxX = ix + iw - 0.8, cMaxY = iyTop + ih - 0.8;
 
       const dimItems = [];
       const dashItems = [];
@@ -1706,7 +1726,10 @@
             let [px, py] = toPdf(pts[0][0], pts[0][1]);
             for (let k = 1; k < pts.length; k++) {
               const [nx, ny] = toPdf(pts[k][0], pts[k][1]);
-              doc.line(px, py, nx, ny);
+              const clipped = clipSegmentToRect(px, py, nx, ny, cMinX, cMinY, cMaxX, cMaxY);
+              if (clipped) {
+                doc.line(clipped[0], clipped[1], clipped[2], clipped[3]);
+              }
               px = nx;
               py = ny;
             }
@@ -1714,7 +1737,9 @@
             const mr = e.r / scale;
             if (mr > 0.04) {
               const [xc, yc] = toPdf(e.x, e.y);
-              doc.circle(xc, yc, mr, "S");
+              if (xc + mr >= cMinX && xc - mr <= cMaxX && yc + mr >= cMinY && yc - mr <= cMaxY) {
+                doc.circle(xc, yc, mr, "S");
+              }
             }
           }
         }
@@ -1726,13 +1751,14 @@
       drawVectorGroup(dashItems, 0.24 * lineBoost, true);
       drawVectorGroup(geomItems, 0.44 * lineBoost, false);
 
-      // Texts (vector ASCII/Latin-1 + 305-DPI Malgun Gothic Korean stamps)
+      // Texts (vector ASCII/Latin-1 + 406-DPI opaque JPEG Korean stamps)
       for (const e of textItems) {
         const rawT = normalizeCadText(e.text || "");
         if (!rawT) continue;
         const role = e.role || "note";
         const col = mapPrintColor(e.color || "#000000", colorMode, role);
         const [xt, yt] = toPdf(e.x, e.y);
+        if (xt < cMinX - 5 || xt > cMaxX + 5 || yt < cMinY - 5 || yt > cMaxY + 5) continue;
         const hMm = (e.height / scale) * textScale;
         const minMm = role === "note"
           ? (isA3 ? 2.5 : 2.15) * Math.min(textScale, 1.35)
@@ -1751,8 +1777,6 @@
           });
         });
       }
-
-      doc.restoreGraphicsState();
 
       // Sheet Borders & Zones (100% pure PDF vectors)
       const isMono = colorMode === "mono";
@@ -1811,7 +1835,7 @@
         doc.rect(ix, tbYTop, nw, hdrH, "FD");
 
         drawText(doc, "주석 / 가공 특기사항 (NOTES)", ix + 2.2, tbYTop + hdrH * 0.5, isA3 ? 2.5 : 2.15, {
-          color: "#000000", bold: true, align: "left", baseline: "middle", maxWidthMm: nw - 4.4,
+          color: "#000000", bgColor: isMono ? "#ffffff" : "#f1f5f9", bold: true, align: "left", baseline: "middle", maxWidthMm: nw - 4.4,
         });
 
         const rawNotes = (sheet.notes || "").trim();

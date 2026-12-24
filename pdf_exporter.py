@@ -381,7 +381,7 @@ def render_sheets_to_pdf_bytes(
                     if len(pts) < 2:
                         continue
                     if e.get("fill"):
-                        poly = Polygon(pts, closed=True, facecolor=col, edgecolor=col, linewidth=0.35, alpha=0.9, zorder=3)
+                        poly = Polygon(pts, closed=True, facecolor=col, edgecolor=col, linewidth=0.35, alpha=1.0, zorder=3)
                         poly.set_clip_path(clip_rect)
                         ax.add_patch(poly)
                     elif is_dashed:
@@ -479,7 +479,7 @@ def render_sheets_to_pdf_bytes(
                     rotation=e.get("rotation", 0.0),
                     ha="left",
                     va="bottom",
-                    bbox=dict(facecolor="#ffffff", edgecolor="none", pad=pad_box, alpha=0.88),
+                    bbox=dict(facecolor="#ffffff", edgecolor="none", pad=pad_box, alpha=1.0),
                     zorder=z_ord,
                 )
                 txt_artist.set_clip_path(clip_rect)

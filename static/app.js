@@ -188,6 +188,7 @@
     modalColorMode: $("modalColorMode"),
     pdfPreviewFrame: $("pdfPreviewFrame"),
     btnBrowserPrint: $("btnBrowserPrint"),
+    btnOpenPdfTab: $("btnOpenPdfTab"),
     btnWindowsDirectPrint: $("btnWindowsDirectPrint"),
     btnModalDownloadPdf: $("btnModalDownloadPdf"),
     settingsModal: $("settingsModal"),
@@ -2414,6 +2415,11 @@
   }
 
   els.btnBrowserPrint.addEventListener("click", printVectorCleanly);
+  if (els.btnOpenPdfTab) {
+    els.btnOpenPdfTab.addEventListener("click", () => {
+      if (state.previewBlobUrl) window.open(state.previewBlobUrl, "_blank");
+    });
+  }
 
   els.btnWindowsDirectPrint.addEventListener("click", async () => {
     if (!state.previewSheets.length) return;
