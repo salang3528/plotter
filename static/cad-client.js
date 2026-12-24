@@ -619,21 +619,33 @@
   // =========================================================================
   let libreDwgPromise = null;
 
-  async function getLibreDwg() {
+  async function getLibreDwg(customBaseDir = null) {
     if (libreDwgPromise) return libreDwgPromise;
     libreDwgPromise = (async () => {
-      const cdnBase = "https://cdn.jsdelivr.net/npm/@mlightcad/libredwg-web@0.6.4";
-      const mod = await import(`${cdnBase}/dist/libredwg-web.js`);
-      const LibreDwg = mod.LibreDwg || mod.default?.LibreDwg;
-      const Dwg_File_Type = mod.Dwg_File_Type || { DWG: 0, DXF: 1 };
-      const instance = await LibreDwg.create(`${cdnBase}/wasm/`);
-      return { instance, Dwg_File_Type };
+      try {
+        let base = customBaseDir;
+        if (!base) {
+          base = (typeof window !== "undefined" && window.location?.href)
+            ? new URL("./vendor/libredwg", window.location.href).href.replace(/\/+$/, "")
+            : "./vendor/libredwg";
+        }
+        const mod = await import(`${base}/dist/libredwg-web.js`);
+        const LibreDwg = mod.LibreDwg || mod.default?.LibreDwg;
+        const Dwg_File_Type = mod.Dwg_File_Type || { DWG: 0, DXF: 1 };
+        // IMPORTANT: LibreDwg.create appends "/<filename>" internally -> never pass a trailing slash!
+        const wasmDir = `${base}/wasm`.replace(/\/+$/, "");
+        const instance = await LibreDwg.create(wasmDir);
+        return { instance, Dwg_File_Type };
+      } catch (err) {
+        libreDwgPromise = null;
+        throw err;
+      }
     })();
     return libreDwgPromise;
   }
 
-  async function parseDwgInBrowser(arrayBuffer, filename) {
-    const { instance, Dwg_File_Type } = await getLibreDwg();
+  async function parseDwgInBrowser(arrayBuffer, filename, customBaseDir = null) {
+    const { instance, Dwg_File_Type } = await getLibreDwg(customBaseDir);
     const dataPtr = instance.dwg_read_data(new Uint8Array(arrayBuffer), Dwg_File_Type.DWG);
     if (!dataPtr) {
       throw new Error("브라우저 DWG 엔진이 이 버전을 읽지 못했습니다. 로컬 실행(start.bat + ODA) 또는 DXF 변환 후 불러와 주세요.");
@@ -729,6 +741,31 @@
         const ea = ((ent.endAngle || Math.PI * 2) * 180) / Math.PI;
         const pts = arcPoints(ent.center.x, ent.center.y, ent.radius, sa, ea, 24).map((pt) => applyTransform(pt[0], pt[1], xf));
         push({ type: "polyline", pts, closed: false, bbox: bboxFromPts(pts) });
+      } else if (t === "ELLIPSE" && ent.center && ent.majorAxisEndPoint) {
+        const cx = ent.center.x, cy = ent.center.y;
+        const mx = ent.majorAxisEndPoint.x, my = ent.majorAxisEndPoint.y;
+        const a = Math.hypot(mx, my);
+        const b = a * (ent.axisRatio || 1);
+        const rot = Math.atan2(my, mx);
+        const sp = ent.startAngle || 0;
+        const ep = ent.endAngle || Math.PI * 2;
+        const sweep = ep > sp ? ep - sp : Math.PI * 2;
+        const pts = [];
+        for (let i = 0; i <= 28; i++) {
+          const ang = sp + (sweep * i) / 28;
+          const lx = a * Math.cos(ang), ly = b * Math.sin(ang);
+          pts.push(applyTransform(cx + lx * Math.cos(rot) - ly * Math.sin(rot), cy + lx * Math.sin(rot) + ly * Math.cos(rot), xf));
+        }
+        push({ type: "polyline", pts, closed: false, bbox: bboxFromPts(pts) });
+      } else if (t === "SOLID" && ent.corner1 && ent.corner2 && ent.corner3) {
+        const pts = [
+          applyTransform(ent.corner1.x, ent.corner1.y, xf),
+          applyTransform(ent.corner2.x, ent.corner2.y, xf),
+          applyTransform(ent.corner3.x, ent.corner3.y, xf),
+        ];
+        if (ent.corner4) pts.splice(2, 0, applyTransform(ent.corner4.x, ent.corner4.y, xf));
+        pts.push(pts[0]);
+        push({ type: "polyline", pts, closed: true, fill: true, bbox: bboxFromPts(pts) });
       } else if (t === "SPLINE" && Array.isArray(ent.controlPoints)) {
         const src = Array.isArray(ent.fitPoints) && ent.fitPoints.length >= 2 ? ent.fitPoints : ent.controlPoints;
         const pts = src.map((pt) => applyTransform(pt.x, pt.y, xf));
