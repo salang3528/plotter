@@ -79,9 +79,9 @@
       author: "",
       checker: "",
       approver: "",
-      colorMode: "clarity",
+      colorMode: "mono",
       textScale: "1.25",
-      lineBoost: "1.05",
+      lineBoost: "1.15",
       showZones: true,
     };
   }
@@ -185,6 +185,7 @@
     btnDeleteActiveSheet: $("btnDeleteActiveSheet"),
     printModal: $("printModal"),
     printModalTitle: $("printModalTitle"),
+    modalColorMode: $("modalColorMode"),
     pdfPreviewFrame: $("pdfPreviewFrame"),
     btnBrowserPrint: $("btnBrowserPrint"),
     btnWindowsDirectPrint: $("btnWindowsDirectPrint"),
@@ -1957,7 +1958,7 @@
     showToast(`전체 ${state.sheets.length}개 도곽에 공통 항목을 일괄 적용했습니다.`);
   });
 
-  els.selectColorMode.value = state.defaults.colorMode || "clarity";
+  els.selectColorMode.value = state.defaults.colorMode || "mono";
   els.selectTextScale.value = state.defaults.textScale || "1.25";
   els.selectLineBoost.value = state.defaults.lineBoost || "1.05";
   els.chkZones.checked = state.defaults.showZones !== false;
@@ -2268,7 +2269,11 @@
     setLoading(true, `고해상도 벡터 도면 (${sheets.length}장) 생성 중...`);
     try {
       state.previewSheets = sheets;
+      state.previewTitleLabel = titleLabel;
       state.previewFilename = filename;
+      if (els.modalColorMode) {
+        els.modalColorMode.value = els.selectColorMode.value === "clarity" ? "clarity" : "mono";
+      }
 
       if (state.backendMode === "local") {
         const blob = await requestPdfBlob(sheets, filename, false);
@@ -2289,11 +2294,12 @@
             showZones: els.chkZones.checked,
           }
         );
+        state.previewHtml = html;
         if (state.previewBlobUrl) URL.revokeObjectURL(state.previewBlobUrl);
         state.previewBlobUrl = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
         els.pdfPreviewFrame.removeAttribute("src");
         els.pdfPreviewFrame.srcdoc = html;
-        els.printModalTitle.textContent = `${titleLabel} (${sheets.length}장 · 벡터 인쇄/PDF 저장)`;
+        els.printModalTitle.textContent = `${titleLabel} (${sheets.length}장 · 선명 벡터 인쇄)`;
       }
       els.printModal.classList.remove("hidden");
     } catch (err) {
@@ -2301,6 +2307,17 @@
     } finally {
       setLoading(false);
     }
+  }
+
+  if (els.modalColorMode) {
+    els.modalColorMode.addEventListener("change", () => {
+      els.selectColorMode.value = els.modalColorMode.value;
+      state.defaults.colorMode = els.modalColorMode.value;
+      saveDefaults();
+      if (state.previewSheets?.length) {
+        openPrintPreview(state.previewSheets, state.previewTitleLabel || "도면 출력 미리보기", state.previewFilename);
+      }
+    });
   }
 
   function triggerBlobDownload(blobUrl, filename) {
@@ -2381,14 +2398,30 @@
     }
   });
 
-  els.btnBrowserPrint.addEventListener("click", () => {
+  function printVectorCleanly() {
+    if (state.backendMode !== "local" && state.previewHtml) {
+      // Opening in a dedicated clean top-level print window avoids iframe scaling/rasterization artifacts!
+      const w = window.open("", "_blank");
+      if (w) {
+        w.document.open();
+        w.document.write(state.previewHtml);
+        w.document.close();
+        w.focus();
+        setTimeout(() => {
+          try { w.print(); } catch (_) {}
+        }, 250);
+        return;
+      }
+    }
     try {
       els.pdfPreviewFrame.contentWindow.focus();
       els.pdfPreviewFrame.contentWindow.print();
     } catch (_) {
       window.open(state.previewBlobUrl, "_blank");
     }
-  });
+  }
+
+  els.btnBrowserPrint.addEventListener("click", printVectorCleanly);
 
   els.btnWindowsDirectPrint.addEventListener("click", async () => {
     if (!state.previewSheets.length) return;
@@ -2414,8 +2447,8 @@
 
   els.btnModalDownloadPdf.addEventListener("click", () => {
     if (state.backendMode !== "local") {
-      showToast("인쇄 대화상자에서 'PDF로 저장'을 선택하면 고해상도 벡터 PDF로 저장됩니다!", 4000);
-      try { els.pdfPreviewFrame.contentWindow.focus(); els.pdfPreviewFrame.contentWindow.print(); } catch (_) {}
+      showToast("인쇄 대화상자에서 대상을 'PDF로 저장'으로 선택하시면 100% 벡터 PDF로 저장됩니다!", 4500);
+      printVectorCleanly();
       return;
     }
     if (state.previewBlobUrl) {

@@ -1100,13 +1100,16 @@
   }
 
   function mapPrintColor(hex, colorMode, role) {
+    if (colorMode === "mono") {
+      // 100% pure #000000 (ZERO gray halftone dithering on B&W laser printers -> solid unbroken lines!)
+      return "#000000";
+    }
     if (colorMode === "clarity") {
       if (role === "dim") return "#1d4ed8";
-      if (role === "dim_text") return "#0f172a";
+      if (role === "dim_text") return "#000000";
       if (role === "note") return "#991b1b";
       return "#000000";
     }
-    if (colorMode === "mono") return role === "dim" ? "#475569" : "#000000";
     if (colorMode === "original") return /^#(ffffff|f8fafc|e2e8f0|f1f5f9)$/i.test(hex) ? "#000000" : hex;
     // darkened
     const h = (hex || "#000000").replace("#", "");
@@ -1232,54 +1235,63 @@
           const lns = rawT.split("\n");
           lns.forEach((ln, li) => {
             const ly = +(yt + li * fontMm * 1.24).toFixed(2);
+            // Avoid paint-order="stroke fill" (triggers low-DPI rasterization in Chrome/Windows print drivers!).
+            // Instead emit a crisp vector white knockout rect + pure vector text.
+            const estW = +(Math.max(ln.length * fontMm * 0.68, fontMm * 1.2) + 0.9).toFixed(2);
+            const estH = +(fontMm * 1.12).toFixed(2);
+            const rx = +(xt - 0.35).toFixed(2);
+            const ry = +(ly - fontMm * 0.92).toFixed(2);
             textEls.push(
-              `<text x="${xt}" y="${ly}" font-size="${fontMm.toFixed(2)}" font-weight="${fw}" fill="${col}" stroke="#ffffff" stroke-width="${(fontMm * 0.34).toFixed(2)}" paint-order="stroke fill" stroke-linejoin="round"${rotAttr}>${escXml(ln)}</text>`
+              `<g${rotAttr}><rect x="${rx}" y="${ry}" width="${estW}" height="${estH}" fill="#ffffff" stroke="none"/><text x="${xt}" y="${ly}" font-size="${fontMm.toFixed(2)}" font-weight="${fw}" fill="${col}" stroke="none">${escXml(ln)}</text></g>`
             );
           });
         }
       }
 
-      // Stroke widths in mm (1pt ≈ 0.353mm)
-      const swDim = (0.16 * lineBoost).toFixed(3);
-      const swDash = (0.17 * lineBoost).toFixed(3);
-      const swGeom = (0.34 * lineBoost).toFixed(3);
+      // Solid ISO/KS CAD stroke widths in mm — thick enough so 300/600 DPI laser printers NEVER drop pixels!
+      // Separate geometry (bold) vs dimensions (crisp thin) purely by line weight in mono mode!
+      const swDim = (0.24 * lineBoost).toFixed(3);
+      const swDash = (0.26 * lineBoost).toFixed(3);
+      const swGeom = (0.48 * lineBoost).toFixed(3);
+      const isMono = colorMode === "mono";
+      const borderSubCol = isMono ? "#000000" : "#475569";
 
       let svgContent = `<defs><clipPath id="clip-${sheetNum}"><rect x="${m.innerX + 0.8}" y="${sy(m.innerY + m.innerH) + 0.8}" width="${m.innerW - 1.6}" height="${m.innerH - 1.6}"/></clipPath></defs>`;
       svgContent += `<rect x="0" y="0" width="${pw}" height="${ph}" fill="#ffffff"/>`;
 
-      // Geometry + dim + text inside clip path
-      svgContent += `<g clip-path="url(#clip-${sheetNum})" fill="none" stroke-linecap="round" stroke-linejoin="round">`;
+      // Geometry + dim + text inside clip path (shape-rendering=geometricPrecision keeps pure vector crispness)
+      svgContent += `<g clip-path="url(#clip-${sheetNum})" fill="none" stroke-linecap="round" stroke-linejoin="round" shape-rendering="geometricPrecision">`;
       for (const [col, d] of dimPaths) svgContent += `<path d="${d}" stroke="${col}" stroke-width="${swDim}"/>`;
-      for (const [col, d] of dashPaths) svgContent += `<path d="${d}" stroke="${col}" stroke-width="${swDash}" stroke-dasharray="1.8 0.9"/>`;
+      for (const [col, d] of dashPaths) svgContent += `<path d="${d}" stroke="${col}" stroke-width="${swDash}" stroke-dasharray="2.0 1.0"/>`;
       for (const [col, d] of geomPaths) svgContent += `<path d="${d}" stroke="${col}" stroke-width="${swGeom}"/>`;
       svgContent += textEls.join("");
       svgContent += `</g>`;
 
-      // Borders & Zones
+      // Borders & Zones (solid pure black >=0.24mm so laser printers never dither or drop lines)
       const ix = m.innerX, iyTop = sy(m.innerY + m.innerH), iw = m.innerW, ih = m.innerH;
-      svgContent += `<rect x="${ix}" y="${iyTop}" width="${iw}" height="${ih}" fill="none" stroke="#000000" stroke-width="0.48"/>`;
-      svgContent += `<rect x="${ix - 2.2}" y="${iyTop - 2.2}" width="${iw + 4.4}" height="${ih + 4.4}" fill="none" stroke="#64748b" stroke-width="0.16"/>`;
+      svgContent += `<rect x="${ix}" y="${iyTop}" width="${iw}" height="${ih}" fill="none" stroke="#000000" stroke-width="0.58"/>`;
+      svgContent += `<rect x="${ix - 2.2}" y="${iyTop - 2.2}" width="${iw + 4.4}" height="${ih + 4.4}" fill="none" stroke="${borderSubCol}" stroke-width="0.24"/>`;
 
       if (showZones) {
         const cols = iw > 320 ? 6 : 4;
         const rows = ih > 250 ? 4 : 3;
         for (let c = 1; c < cols; c++) {
           const x = ix + (iw * c) / cols;
-          svgContent += `<line x1="${x}" y1="${iyTop - 2.2}" x2="${x}" y2="${iyTop}" stroke="#64748b" stroke-width="0.16"/>`;
-          svgContent += `<line x1="${x}" y1="${iyTop + ih}" x2="${x}" y2="${iyTop + ih + 2.2}" stroke="#64748b" stroke-width="0.16"/>`;
+          svgContent += `<line x1="${x}" y1="${iyTop - 2.2}" x2="${x}" y2="${iyTop}" stroke="${borderSubCol}" stroke-width="0.22"/>`;
+          svgContent += `<line x1="${x}" y1="${iyTop + ih}" x2="${x}" y2="${iyTop + ih + 2.2}" stroke="${borderSubCol}" stroke-width="0.22"/>`;
         }
         for (let c = 0; c < cols; c++) {
           const xc = ix + (iw * (c + 0.5)) / cols;
-          svgContent += `<text x="${xc}" y="${iyTop - 0.65}" font-size="1.75" fill="#475569" text-anchor="middle">${c + 1}</text>`;
+          svgContent += `<text x="${xc}" y="${iyTop - 0.6}" font-size="1.85" fill="${borderSubCol}" text-anchor="middle">${c + 1}</text>`;
         }
         for (let r = 1; r < rows; r++) {
           const y = iyTop + (ih * r) / rows;
-          svgContent += `<line x1="${ix - 2.2}" y1="${y}" x2="${ix}" y2="${y}" stroke="#64748b" stroke-width="0.16"/>`;
-          svgContent += `<line x1="${ix + iw}" y1="${y}" x2="${ix + iw + 2.2}" y2="${y}" stroke="#64748b" stroke-width="0.16"/>`;
+          svgContent += `<line x1="${ix - 2.2}" y1="${y}" x2="${ix}" y2="${y}" stroke="${borderSubCol}" stroke-width="0.22"/>`;
+          svgContent += `<line x1="${ix + iw}" y1="${y}" x2="${ix + iw + 2.2}" y2="${y}" stroke="${borderSubCol}" stroke-width="0.22"/>`;
         }
         for (let r = 0; r < rows; r++) {
           const yc = iyTop + (ih * (r + 0.5)) / rows + 0.6;
-          svgContent += `<text x="${ix - 1.1}" y="${yc}" font-size="1.75" fill="#475569" text-anchor="middle">${String.fromCharCode(65 + r)}</text>`;
+          svgContent += `<text x="${ix - 1.1}" y="${yc}" font-size="1.85" fill="${borderSubCol}" text-anchor="middle">${String.fromCharCode(65 + r)}</text>`;
         }
       }
 
@@ -1292,9 +1304,9 @@
 
       if (nw >= 35) {
         const hdrH = isA3 ? 6.0 : 5.2;
-        svgContent += `<rect x="${ix}" y="${tbYTop}" width="${nw}" height="${th}" fill="#ffffff" stroke="#000000" stroke-width="0.42"/>`;
-        svgContent += `<rect x="${ix}" y="${tbYTop}" width="${nw}" height="${hdrH}" fill="#f1f5f9" stroke="#000000" stroke-width="0.26"/>`;
-        svgContent += `<text x="${ix + 2.2}" y="${tbYTop + hdrH * 0.70}" font-size="${isA3 ? 2.6 : 2.25}" font-weight="700" fill="#0f172a">주석 / 가공 특기사항 (NOTES)</text>`;
+        svgContent += `<rect x="${ix}" y="${tbYTop}" width="${nw}" height="${th}" fill="#ffffff" stroke="#000000" stroke-width="0.48"/>`;
+        svgContent += `<rect x="${ix}" y="${tbYTop}" width="${nw}" height="${hdrH}" fill="${isMono ? "#ffffff" : "#f1f5f9"}" stroke="#000000" stroke-width="0.32"/>`;
+        svgContent += `<text x="${ix + 2.2}" y="${tbYTop + hdrH * 0.70}" font-size="${isA3 ? 2.6 : 2.25}" font-weight="700" fill="#000000">주석 / 가공 특기사항 (NOTES)</text>`;
 
         const rawNotes = (sheet.notes || "").trim();
         const noteLines = rawNotes
@@ -1308,39 +1320,41 @@
         const step = Math.min((th - hdrH - 2.4) / Math.max(noteLines.length, 1), nFs * 1.65);
         noteLines.slice(0, 7).forEach((ln, li) => {
           const ny = tbYTop + hdrH + 2.0 + li * step + nFs * 0.85;
-          const isWarn = /마스킹|용접/.test(ln);
+          const isWarn = !isMono && /마스킹|용접/.test(ln);
           const isBold = /마스킹|용접|스탠드|버링|사발|사라/.test(ln);
-          svgContent += `<text x="${ix + 2.4}" y="${ny.toFixed(2)}" font-size="${nFs}" font-weight="${isBold ? 700 : 500}" fill="${isWarn ? "#991b1b" : "#0f172a"}">${escXml(ln.slice(0, 62))}</text>`;
+          svgContent += `<text x="${ix + 2.4}" y="${ny.toFixed(2)}" font-size="${nFs}" font-weight="${isBold ? 700 : 500}" fill="${isWarn ? "#991b1b" : "#000000"}">${escXml(ln.slice(0, 62))}</text>`;
         });
       }
 
-      // 3-Row Sheet-Metal Title Block
-      svgContent += `<rect x="${tx}" y="${tbYTop}" width="${tw}" height="${th}" fill="#ffffff" stroke="#000000" stroke-width="0.45"/>`;
+      // 3-Row Sheet-Metal Title Block (solid crisp borders >=0.28mm)
+      svgContent += `<rect x="${tx}" y="${tbYTop}" width="${tw}" height="${th}" fill="#ffffff" stroke="#000000" stroke-width="0.50"/>`;
       const y1 = tbYTop + th * 0.38;
       const y2 = tbYTop + th * 0.69;
       const yBot = tbYTop + th;
-      svgContent += `<line x1="${tx}" y1="${y1}" x2="${tx + tw}" y2="${y1}" stroke="#000000" stroke-width="0.28"/>`;
-      svgContent += `<line x1="${tx}" y1="${y2}" x2="${tx + tw}" y2="${y2}" stroke="#000000" stroke-width="0.26"/>`;
+      svgContent += `<line x1="${tx}" y1="${y1}" x2="${tx + tw}" y2="${y1}" stroke="#000000" stroke-width="0.34"/>`;
+      svgContent += `<line x1="${tx}" y1="${y2}" x2="${tx + tw}" y2="${y2}" stroke="#000000" stroke-width="0.32"/>`;
 
       const t1 = tx + tw * 0.24, t2 = tx + tw * 0.74, t3 = tx + tw * 0.826, t4 = tx + tw * 0.913;
       const m1 = tx + tw * 0.24, m2 = tx + tw * 0.42, m3 = tx + tw * 0.64;
       const b1 = tx + tw * 0.30, b2 = tx + tw * 0.50, b3 = tx + tw * 0.66, b4 = tx + tw * 0.88;
-      [t1, t2].forEach((x) => { svgContent += `<line x1="${x}" y1="${tbYTop}" x2="${x}" y2="${y1}" stroke="#000000" stroke-width="0.26"/>`; });
-      [t3, t4].forEach((x) => { svgContent += `<line x1="${x}" y1="${tbYTop}" x2="${x}" y2="${y1}" stroke="#000000" stroke-width="0.16"/>`; });
-      [m1, m2, m3].forEach((x) => { svgContent += `<line x1="${x}" y1="${y1}" x2="${x}" y2="${y2}" stroke="#000000" stroke-width="0.26"/>`; });
-      [b1, b2, b3, b4].forEach((x) => { svgContent += `<line x1="${x}" y1="${y2}" x2="${x}" y2="${yBot}" stroke="#000000" stroke-width="0.26"/>`; });
+      [t1, t2].forEach((x) => { svgContent += `<line x1="${x}" y1="${tbYTop}" x2="${x}" y2="${y1}" stroke="#000000" stroke-width="0.30"/>`; });
+      [t3, t4].forEach((x) => { svgContent += `<line x1="${x}" y1="${tbYTop}" x2="${x}" y2="${y1}" stroke="#000000" stroke-width="0.24"/>`; });
+      [m1, m2, m3].forEach((x) => { svgContent += `<line x1="${x}" y1="${y1}" x2="${x}" y2="${y2}" stroke="#000000" stroke-width="0.30"/>`; });
+      [b1, b2, b3, b4].forEach((x) => { svgContent += `<line x1="${x}" y1="${y2}" x2="${x}" y2="${yBot}" stroke="#000000" stroke-width="0.30"/>`; });
 
-      const lblFs = isA3 ? 1.8 : 1.55;
+      const lblFs = isA3 ? 1.85 : 1.6;
       const valFs = isA3 ? 3.05 : 2.6;
       const ttlFs = isA3 ? 3.65 : 3.15;
+      const lblCol = isMono ? "#000000" : "#475569";
 
       function cell(x0, yTopC, x1, yBotC, label, val, fs = valFs, bold = false, col = "#000000") {
         const cxC = ((x0 + x1) * 0.5).toFixed(2);
         const ly = (yTopC + lblFs + 0.6).toFixed(2);
         const vy = (yTopC + (yBotC - yTopC) * 0.72).toFixed(2);
+        const useCol = isMono ? "#000000" : col;
         return (
-          `<text x="${(x0 + 1.1).toFixed(2)}" y="${ly}" font-size="${lblFs}" fill="#475569">${escXml(label)}</text>` +
-          `<text x="${cxC}" y="${vy}" font-size="${fs}" font-weight="${bold ? 700 : 400}" fill="${col}" text-anchor="middle">${escXml(val || "-")}</text>`
+          `<text x="${(x0 + 1.1).toFixed(2)}" y="${ly}" font-size="${lblFs}" fill="${lblCol}">${escXml(label)}</text>` +
+          `<text x="${cxC}" y="${vy}" font-size="${fs}" font-weight="${bold ? 700 : 500}" fill="${useCol}" text-anchor="middle">${escXml(val || "-")}</text>`
         );
       }
 
@@ -1372,38 +1386,55 @@
 <title>도곽 프로 벡터 도면 출력</title>
 <style>
   @page { size: ${firstM.paperW}mm ${firstM.paperH}mm; margin: 0; }
-  * { box-sizing: border-box; margin: 0; padding: 0; }
-  body {
-    background: #334155;
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  html, body {
     font-family: "Malgun Gothic", "맑은 고딕", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 18px;
-    padding: 18px;
   }
-  .sheet-page {
-    background: #ffffff;
-    box-shadow: 0 10px 30px rgba(0,0,0,0.45);
-    max-width: 100%;
-    height: auto !important;
-  }
-  .sheet-page svg {
-    display: block;
-    width: 100%;
-    height: auto;
-    font-family: "Malgun Gothic", "맑은 고딕", "Noto Sans KR", sans-serif;
+  @media screen {
+    body {
+      background: #334155;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 18px;
+      padding: 18px;
+    }
+    .sheet-page {
+      background: #ffffff;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.45);
+      max-width: 100%;
+      height: auto !important;
+    }
+    .sheet-page svg {
+      display: block;
+      width: 100%;
+      height: auto;
+      font-family: "Malgun Gothic", "맑은 고딕", "Noto Sans KR", sans-serif;
+    }
   }
   @media print {
-    body { background: #fff; padding: 0; gap: 0; display: block; }
+    html, body {
+      background: #ffffff;
+      width: auto;
+      height: auto;
+      margin: 0;
+      padding: 0;
+    }
     .sheet-page {
-      box-shadow: none;
-      max-width: none;
+      margin: 0;
+      padding: 0;
+      background: #ffffff;
       page-break-after: always;
       break-after: page;
+      overflow: hidden;
     }
     .sheet-page:last-child { page-break-after: auto; break-after: auto; }
-    .sheet-page svg { width: 100%; height: 100%; }
+    .sheet-page svg {
+      display: block;
+      width: 100%;
+      height: 100%;
+      font-family: "Malgun Gothic", "맑은 고딕", "Noto Sans KR", sans-serif;
+    }
   }
 </style>
 </head>

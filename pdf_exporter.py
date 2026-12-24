@@ -60,9 +60,8 @@ def _map_print_color(hex_color: str, color_mode: str = "clarity", role: str = "g
         return "#000000"          # Pure jet black for part outlines & holes
 
     if color_mode == "mono":
-        if role == "dim":
-            return "#475569"      # Distinct dark slate for dimension lines so part outline pops!
-        return "#000000"          # Pure black for part geometry, numbers, and Korean notes
+        # Pure #000000 everywhere so B&W laser printers NEVER halftone-dither lines into broken dots!
+        return "#000000"
 
     if color_mode == "original":
         if hex_color.lower() in ("#ffffff", "#f8fafc", "#e2e8f0", "#f1f5f9"):
@@ -420,9 +419,9 @@ def render_sheets_to_pdf_bytes(
                 elif etype == "text":
                     texts_to_draw.append(e)
 
-            # Draw dimension/leader lines first (thin & crisp)
+            # Draw dimension/leader lines first (solid >=0.55pt so 300/600dpi laser printers never drop pixels)
             if dim_segs:
-                lc_dim = LineCollection(dim_segs, colors=dim_colors, linewidths=0.45 * line_boost, zorder=2)
+                lc_dim = LineCollection(dim_segs, colors=dim_colors, linewidths=0.58 * line_boost, zorder=2)
                 lc_dim.set_clip_path(clip_rect)
                 ax.add_collection(lc_dim)
 
@@ -431,7 +430,7 @@ def render_sheets_to_pdf_bytes(
                 lc_dash = LineCollection(
                     dashed_segs,
                     colors=dashed_colors,
-                    linewidths=0.48 * line_boost,
+                    linewidths=0.62 * line_boost,
                     linestyles=(0, (4, 2)),
                     zorder=3,
                 )
@@ -440,7 +439,7 @@ def render_sheets_to_pdf_bytes(
 
             # Draw main part outlines & holes (bold, jet-black, razor-sharp!)
             if geom_segs:
-                lc_geom = LineCollection(geom_segs, colors=geom_colors, linewidths=0.95 * line_boost, zorder=4)
+                lc_geom = LineCollection(geom_segs, colors=geom_colors, linewidths=1.15 * line_boost, zorder=4)
                 lc_geom.set_clip_path(clip_rect)
                 ax.add_collection(lc_geom)
 
