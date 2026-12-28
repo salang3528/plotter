@@ -2236,16 +2236,16 @@
     });
   }
 
-  function renderSheetsToImagePdfBlob(entitiesById, sheets, opts = {}) {
-    // Ultra-compatible A3/A4 PDF: renders each sheet at native 300 DPI (4961x3508 for A3!)
-    // and embeds as a single opaque high-quality RGB JPEG on exact ISO Portrait-or-Landscape PDF page.
-    // Completely bypasses Chrome/Windows GDI A3 vector & multi-XObject bugs!
-    const jsPDFCtor = (typeof window !== "undefined" && window.jspdf && window.jspdf.jsPDF) || opts.jsPDF;
-    if (!jsPDFCtor) throw new Error("PDF 엔진(jsPDF)이 로드되지 않았습니다.");
-
-    let doc = null;
+  async function renderSheetsToCrispPrintHtml(entitiesById, sheets, opts = {}) {
+    // Renders every sheet at true native 300 DPI (A4: 3508x2480, A3: 4961x3508) as lossless PNGs
+    // so browser printing matches Windows Photo Viewer's exact crisp color quality on BOTH A4 and A3!
     const total = sheets.length;
-    sheets.forEach((sheet, idx) => {
+    const first = sheets[0] || { paper: "A4", orientation: "landscape" };
+    const defaultPageSize = `${(first.paper || "A4").toUpperCase()} ${first.orientation || "landscape"}`;
+
+    const pagesHtml = [];
+    for (let idx = 0; idx < sheets.length; idx++) {
+      const sheet = sheets[idx];
       const paper = (sheet.paper || "A4").toUpperCase();
       const orientation = sheet.orientation || "landscape";
       const [shortSide, longSide] = PAPER_MM[paper] || PAPER_MM.A4;
@@ -2253,7 +2253,99 @@
       const ph = orientation === "portrait" ? longSide : shortSide;
 
       const canvas = renderSheetToHighResCanvas(entitiesById, sheet, idx + 1, total, { ...opts, dpi: 300 });
-      const dataUrl = canvas.toDataURL("image/jpeg", 0.96);
+      const dataUrl = canvas.toDataURL("image/png");
+      const pageClass = `page-${paper.toLowerCase()}-${orientation}`;
+      pagesHtml.push(
+        `<div class="sheet-page ${pageClass}" style="--pw:${pw}mm;--ph:${ph}mm;"><img src="${dataUrl}" alt="${escXml(sheet.title || `Sheet ${idx + 1}`)}" /></div>`
+      );
+      // Yield to browser UI thread between sheets for multi-page batch renders
+      if (idx + 1 < sheets.length) await new Promise((r) => setTimeout(r, 10));
+    }
+
+    return `<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<title>도곽 프로 300DPI 고해상도 인쇄</title>
+<style>
+  @page { size: ${defaultPageSize}; margin: 0; }
+  @page a4-landscape { size: A4 landscape; margin: 0; }
+  @page a4-portrait  { size: A4 portrait;  margin: 0; }
+  @page a3-landscape { size: A3 landscape; margin: 0; }
+  @page a3-portrait  { size: A3 portrait;  margin: 0; }
+  * { box-sizing: border-box; margin: 0; padding: 0; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .page-a4-landscape { page: a4-landscape; }
+  .page-a4-portrait  { page: a4-portrait; }
+  .page-a3-landscape { page: a3-landscape; }
+  .page-a3-portrait  { page: a3-portrait; }
+  @media screen {
+    body {
+      background: #334155;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 18px;
+      padding: 18px;
+    }
+    .sheet-page {
+      background: #ffffff;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.45);
+      width: var(--pw);
+      max-width: 100%;
+    }
+    .sheet-page img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+  }
+  @media print {
+    html, body { background: #ffffff; margin: 0; padding: 0; }
+    .sheet-page {
+      width: 100vw;
+      height: 100vh;
+      margin: 0;
+      padding: 0;
+      background: #ffffff;
+      page-break-after: always;
+      break-after: page;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .sheet-page:last-child { page-break-after: auto; break-after: auto; }
+    .sheet-page img {
+      display: block;
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+    }
+  }
+</style>
+</head>
+<body>${pagesHtml.join("\n")}</body>
+</html>`;
+  }
+
+  async function renderSheetsToImagePdfBlob(entitiesById, sheets, opts = {}) {
+    // Ultra-compatible A3/A4 PDF: renders each sheet at native 300 DPI (4961x3508 for A3!)
+    // and embeds as a single opaque 0.98-quality RGB JPEG on exact ISO A3/A4 page (ZERO /SMask, ZERO GDI vector glitches).
+    const jsPDFCtor = (typeof window !== "undefined" && window.jspdf && window.jspdf.jsPDF) || opts.jsPDF;
+    if (!jsPDFCtor) throw new Error("PDF 엔진(jsPDF)이 로드되지 않았습니다.");
+
+    let doc = null;
+    const total = sheets.length;
+    for (let idx = 0; idx < sheets.length; idx++) {
+      const sheet = sheets[idx];
+      const paper = (sheet.paper || "A4").toUpperCase();
+      const orientation = sheet.orientation || "landscape";
+      const [shortSide, longSide] = PAPER_MM[paper] || PAPER_MM.A4;
+      const pw = orientation === "portrait" ? shortSide : longSide;
+      const ph = orientation === "portrait" ? longSide : shortSide;
+
+      const canvas = renderSheetToHighResCanvas(entitiesById, sheet, idx + 1, total, { ...opts, dpi: 300 });
+      const dataUrl = canvas.toDataURL("image/jpeg", 0.98);
 
       if (!doc) {
         doc = new jsPDFCtor({ orientation, unit: "mm", format: paper.toLowerCase(), compress: true });
@@ -2261,7 +2353,8 @@
         doc.addPage(paper.toLowerCase(), orientation);
       }
       doc.addImage(dataUrl, "JPEG", 0, 0, pw, ph, undefined, "NONE");
-    });
+      if (idx + 1 < sheets.length) await new Promise((r) => setTimeout(r, 10));
+    }
     return doc.output("blob");
   }
 
@@ -2337,6 +2430,7 @@
     autoDetectGroupsJS,
     renderSheetsToVectorPrintHtml,
     renderSheetsToVectorPdfBlob,
+    renderSheetsToCrispPrintHtml,
     renderSheetToPngBlob,
     renderSheetsToImagePdfBlob,
     exportSheetToDxfInBrowser,

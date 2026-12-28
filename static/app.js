@@ -2282,28 +2282,31 @@
         const blob = await requestPdfBlob(sheets, filename, false);
         if (state.previewBlobUrl) URL.revokeObjectURL(state.previewBlobUrl);
         state.previewBlobUrl = URL.createObjectURL(blob);
-        els.pdfPreviewFrame.removeAttribute("srcdoc");
-        els.pdfPreviewFrame.src = state.previewBlobUrl;
-        els.printModalTitle.textContent = `${titleLabel} (${sheets.length}장 · 벡터 PDF)`;
-      } else {
-        // Pure-browser Netlify mode: generate a REAL ISO A3/A4 vector PDF blob via jsPDF!
-        await new Promise((r) => setTimeout(r, 20));
-        const pdfBlob = window.CadClientEngine.renderSheetsToVectorPdfBlob(
-          state.entitiesById,
-          sheets,
-          {
-            colorMode: els.selectColorMode.value,
-            textScale: Number(els.selectTextScale.value) || 1.25,
-            lineBoost: Number(els.selectLineBoost.value) || 1.05,
-            showZones: els.chkZones.checked,
-          }
-        );
-        if (state.previewBlobUrl) URL.revokeObjectURL(state.previewBlobUrl);
-        state.previewBlobUrl = URL.createObjectURL(pdfBlob);
         state.previewHtml = null;
         els.pdfPreviewFrame.removeAttribute("srcdoc");
         els.pdfPreviewFrame.src = state.previewBlobUrl;
         els.printModalTitle.textContent = `${titleLabel} (${sheets.length}장 · 벡터 PDF)`;
+      } else {
+        // Pure-browser Netlify mode: use the verified native 300-DPI PNG print engine
+        // (guarantees identical full-color crisp quality on BOTH A4 & A3 inkjets!)
+        await new Promise((r) => setTimeout(r, 20));
+        const printOpts = {
+          colorMode: els.selectColorMode.value,
+          textScale: Number(els.selectTextScale.value) || 1.25,
+          lineBoost: Number(els.selectLineBoost.value) || 1.05,
+          showZones: els.chkZones.checked,
+        };
+        const html = await window.CadClientEngine.renderSheetsToCrispPrintHtml(
+          state.entitiesById,
+          sheets,
+          printOpts
+        );
+        state.previewHtml = html;
+        if (state.previewBlobUrl) URL.revokeObjectURL(state.previewBlobUrl);
+        state.previewBlobUrl = null;
+        els.pdfPreviewFrame.removeAttribute("src");
+        els.pdfPreviewFrame.srcdoc = html;
+        els.printModalTitle.textContent = `${titleLabel} (${sheets.length}장 · 300 DPI 고해상도 출력)`;
       }
       els.printModal.classList.remove("hidden");
     } catch (err) {
@@ -2351,7 +2354,7 @@
   els.btnDownloadCurrentPdf.addEventListener("click", async () => {
     const s = getActiveSheet();
     if (!s) return;
-    setLoading(true, "벡터 PDF 파일 생성 중...");
+    setLoading(true, `300 DPI 고해상도 ${s.paper} PDF 생성 중...`);
     try {
       const fname = `${s.drawingNo}_${s.title}.pdf`;
       let blob;
@@ -2359,7 +2362,7 @@
         blob = await requestPdfBlob([s], fname, true);
       } else {
         await new Promise((r) => setTimeout(r, 20));
-        blob = window.CadClientEngine.renderSheetsToVectorPdfBlob(state.entitiesById, [s], {
+        blob = await window.CadClientEngine.renderSheetsToImagePdfBlob(state.entitiesById, [s], {
           colorMode: els.selectColorMode.value,
           textScale: Number(els.selectTextScale.value) || 1.25,
           lineBoost: Number(els.selectLineBoost.value) || 1.05,
@@ -2369,7 +2372,7 @@
       const url = URL.createObjectURL(blob);
       triggerBlobDownload(url, fname);
       setTimeout(() => URL.revokeObjectURL(url), 5000);
-      showToast(`PDF 저장 완료: ${fname}`);
+      showToast(`300 DPI PDF 저장 완료: ${fname}`);
     } catch (err) {
       alert(err.message);
     } finally {
@@ -2454,20 +2457,53 @@
   });
 
   function printVectorCleanly() {
-    if (state.previewBlobUrl) {
-      try {
-        els.pdfPreviewFrame.contentWindow.focus();
-        els.pdfPreviewFrame.contentWindow.print();
+    if (state.backendMode !== "local" && state.previewHtml) {
+      // Open clean top-level 300-DPI PNG print sheet -> prints with exact A3/A4 photo-viewer sharpness!
+      const w = window.open("", "_blank");
+      if (w) {
+        w.document.open();
+        w.document.write(state.previewHtml);
+        w.document.close();
+        w.focus();
+        setTimeout(() => {
+          try { w.print(); } catch (_) {}
+        }, 300);
         return;
-      } catch (_) {}
-      window.open(state.previewBlobUrl, "_blank");
+      }
+    }
+    try {
+      els.pdfPreviewFrame.contentWindow.focus();
+      els.pdfPreviewFrame.contentWindow.print();
+    } catch (_) {
+      if (state.previewBlobUrl) window.open(state.previewBlobUrl, "_blank");
     }
   }
 
   els.btnBrowserPrint.addEventListener("click", printVectorCleanly);
   if (els.btnOpenPdfTab) {
-    els.btnOpenPdfTab.addEventListener("click", () => {
-      if (state.previewBlobUrl) window.open(state.previewBlobUrl, "_blank");
+    els.btnOpenPdfTab.addEventListener("click", async () => {
+      if (state.backendMode === "local") {
+        if (state.previewBlobUrl) window.open(state.previewBlobUrl, "_blank");
+        return;
+      }
+      if (!state.previewSheets?.length) return;
+      setLoading(true, "300 DPI PDF 생성 중...");
+      try {
+        await new Promise((r) => setTimeout(r, 20));
+        const pdfBlob = await window.CadClientEngine.renderSheetsToImagePdfBlob(state.entitiesById, state.previewSheets, {
+          colorMode: els.selectColorMode.value,
+          textScale: Number(els.selectTextScale.value) || 1.25,
+          lineBoost: Number(els.selectLineBoost.value) || 1.05,
+          showZones: els.chkZones.checked,
+        });
+        if (state.previewBlobUrl) URL.revokeObjectURL(state.previewBlobUrl);
+        state.previewBlobUrl = URL.createObjectURL(pdfBlob);
+        window.open(state.previewBlobUrl, "_blank");
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        setLoading(false);
+      }
     });
   }
 
@@ -2493,10 +2529,32 @@
     }
   });
 
-  els.btnModalDownloadPdf.addEventListener("click", () => {
-    if (state.previewBlobUrl) {
-      triggerBlobDownload(state.previewBlobUrl, state.previewFilename);
-      showToast(`PDF 다운로드 완료: ${state.previewFilename}`);
+  els.btnModalDownloadPdf.addEventListener("click", async () => {
+    if (state.backendMode === "local") {
+      if (state.previewBlobUrl) {
+        triggerBlobDownload(state.previewBlobUrl, state.previewFilename);
+        showToast(`PDF 다운로드 완료: ${state.previewFilename}`);
+      }
+      return;
+    }
+    if (!state.previewSheets?.length) return;
+    setLoading(true, `300 DPI 고해상도 PDF (${state.previewSheets.length}장) 생성 중...`);
+    try {
+      await new Promise((r) => setTimeout(r, 20));
+      const pdfBlob = await window.CadClientEngine.renderSheetsToImagePdfBlob(state.entitiesById, state.previewSheets, {
+        colorMode: els.selectColorMode.value,
+        textScale: Number(els.selectTextScale.value) || 1.25,
+        lineBoost: Number(els.selectLineBoost.value) || 1.05,
+        showZones: els.chkZones.checked,
+      });
+      const url = URL.createObjectURL(pdfBlob);
+      triggerBlobDownload(url, state.previewFilename);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      showToast(`300 DPI PDF 저장 완료: ${state.previewFilename}`);
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setLoading(false);
     }
   });
 
