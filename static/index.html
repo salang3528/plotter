@@ -3,12 +3,12 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>도곽 프로 — DWG 자동 도곽 &amp; 출력기</title>
+  <title>도곽 프로 — DWG/DXF 자동 도곽 &amp; 출력기</title>
   <link rel="stylesheet" href="./style.css" />
 </head>
 <body>
   <div id="app">
-    <!-- Top Toolbar -->
+    <!-- Clean Top Toolbar -->
     <header class="topbar">
       <div class="brand">
         <div class="brand-icon">▢</div>
@@ -20,55 +20,52 @@
 
       <div class="toolbar-group">
         <label class="btn btn-primary" for="fileInput" title="DWG 또는 DXF 도면 불러오기">
-          📂 DWG 불러오기
+          📂 도면 열기
         </label>
         <input id="fileInput" type="file" accept=".dwg,.dxf" hidden />
-        <button id="btnSample" class="btn btn-secondary" title="테스트용 지저분한 샘플 도면 열기">
-          🧪 샘플 도면
+        <button id="btnSample" class="btn btn-secondary" title="테스트용 샘플 도면 열기">
+          🧪 샘플
         </button>
       </div>
 
       <div class="toolbar-divider"></div>
 
-      <!-- Tool Modes -->
+      <!-- Core 4 Editing Tools (Pan is always available via Right-drag / Middle-drag) -->
       <div class="toolbar-group mode-group" role="group" aria-label="편집 도구">
-        <button class="btn btn-mode active" data-mode="select" title="도형을 클릭하여 A4/A3 도곽 생성 (단축키 1)">
+        <button class="btn btn-mode active" data-mode="select" title="도형을 클릭해 A4/A3 도곽 생성 (단축키 1)">
           <span class="key">1</span> 도형 클릭
         </button>
-        <button class="btn btn-mode mode-merge" data-mode="merge" title="같은 형상 합치기 — 클릭 또는 드래그 박스 (단축키 2)">
+        <button class="btn btn-mode mode-merge" data-mode="merge" title="같은 형상 합치기 — 클릭/드래그 (단축키 2)">
           <span class="key">2</span> 합치기 (+)
         </button>
-        <button class="btn btn-mode mode-drop" data-mode="drop" title="다른 형상 떨구기/제외 — 클릭 또는 드래그 박스 (단축키 3)">
+        <button class="btn btn-mode mode-drop" data-mode="drop" title="다른 형상/잡선 떨구기 — 클릭/드래그 (단축키 3)">
           <span class="key">3</span> 떨구기 (-)
         </button>
-        <button class="btn btn-mode mode-split" data-mode="split" title="선택한 부분을 별도 도곽으로 분리 (단축키 4)">
+        <button class="btn btn-mode mode-split" data-mode="split" title="선택 영역을 별도 도곽으로 분리 (단축키 4)">
           <span class="key">4</span> 새 도곽 분리
-        </button>
-        <button class="btn btn-mode" data-mode="pan" title="화면 이동 (단축키 Space / 마우스 우클릭 드래그)">
-          ✋ 이동
         </button>
       </div>
 
       <div class="toolbar-divider"></div>
 
       <div class="toolbar-group">
-        <button id="btnAutoAll" class="btn btn-secondary" title="도면 내 모든 형상을 자동으로 찾아 도곽 일괄 생성">
+        <button id="btnAutoAll" class="btn btn-secondary" title="도면 전체 형상을 자동으로 찾아 도곽 일괄 생성">
           ✨ 전체 자동 도곽
         </button>
         <button id="btnUndo" class="btn btn-icon" title="실행 취소 (Ctrl+Z)">↩</button>
         <button id="btnFit" class="btn btn-icon" title="전체 화면 맞춤 (F)">⛶</button>
-        <button id="btnTheme" class="btn btn-icon" title="CAD 배경색 전환 (다크/화이트)">◐</button>
-        <button id="btnHideExcluded" class="btn btn-icon" title="현재 도곽에 포함되지 않은 주변 잡선 숨기기 미리보기">👁</button>
-        <button id="btnSettings" class="btn btn-icon" title="ODA 변환기 경로 설정">⚙</button>
+        <button id="btnTheme" class="btn btn-icon" title="배경색 전환 (다크/화이트)">◐</button>
+        <button id="btnHideExcluded" class="btn btn-icon" title="현재 도곽에 포함된 도형만 보기">👁</button>
+        <button id="btnSettings" class="btn btn-icon hidden" title="ODA 변환기 경로 설정">⚙</button>
       </div>
 
       <div class="toolbar-spacer"></div>
 
       <div class="toolbar-group">
-        <button id="btnPrintCurrent" class="btn btn-accent" title="선택한 도곽 미리보기 및 인쇄">
+        <button id="btnPrintCurrent" class="btn btn-accent" title="선택한 도곽 미리보기 및 출력">
           🖨 현재 도곽 출력
         </button>
-        <button id="btnPrintAll" class="btn btn-success" title="체크된 모든 도곽 일괄 PDF / 인쇄">
+        <button id="btnPrintAll" class="btn btn-success" title="체크된 모든 도곽 일괄 출력">
           📑 전체 일괄 출력
         </button>
       </div>
@@ -76,36 +73,34 @@
 
     <!-- Main Workspace -->
     <main class="workspace">
-      <!-- Left Panel: Sheets, Proximity Control, Layers -->
+      <!-- Left Panel: Proximity Control, Sheet List, Collapsible Layers -->
       <aside class="sidebar sidebar-left">
-        <!-- Proximity Control -->
         <section class="panel-section">
           <div class="section-header">
             <h3>근접 형상 컨트롤</h3>
-            <span class="badge" id="tolBadge">25 mm</span>
+            <span class="badge" id="tolBadge">80 mm</span>
           </div>
           <p class="help-text">
-            슬라이더로 가까이 있거나 조금 떨어진 부분을 묶는 허용 거리를 조절하세요.
+            가까이 있거나 조금 떨어진 부분을 하나로 묶는 허용 거리를 조절하세요.
           </p>
           <div class="slider-row">
-            <input type="range" id="tolSlider" min="1" max="300" step="1" value="25" />
-            <input type="number" id="tolInput" min="0.5" max="10000" step="1" value="25" class="num-input" />
+            <input type="range" id="tolSlider" min="1" max="600" step="1" value="80" />
+            <input type="number" id="tolInput" min="1" max="10000" step="5" value="80" class="num-input" />
           </div>
           <div class="btn-grid-2">
             <button id="btnReclusterActive" class="btn btn-sm btn-secondary" title="현재 도곽 기준으로 슬라이더 거리 내 주변 요소 다시 묶기">
               🔄 이 거리로 재탐색
             </button>
-            <button id="btnTightenSplit" class="btn btn-sm btn-secondary" title="현재 도곽의 덩어리를 더 촘촘하게 쪼개서 떨구기 쉽게 만들기">
+            <button id="btnTightenSplit" class="btn btn-sm btn-secondary" title="현재 도곽을 세부 덩어리별 색상으로 쪼개서 떨구기 쉽게 표시">
               ✂ 세부 덩어리 분리
             </button>
           </div>
         </section>
 
-        <!-- Sheet List -->
         <section class="panel-section flex-grow">
           <div class="section-header">
             <h3>도곽 목록 (<span id="sheetCount">0</span>)</h3>
-            <button id="btnClearSheets" class="btn-link danger" title="모든 도곽 지우기">전체 삭제</button>
+            <button id="btnClearSheets" class="btn-link danger">전체 삭제</button>
           </div>
           <div id="sheetList" class="sheet-list">
             <div class="empty-state">
@@ -114,66 +109,60 @@
           </div>
         </section>
 
-        <!-- Layer Visibility -->
-        <section class="panel-section layers-section">
-          <div class="section-header">
+        <details class="panel-section layers-details">
+          <summary class="section-header clickable">
             <h3>레이어 (<span id="layerCount">0</span>)</h3>
-            <button id="btnToggleAllLayers" class="btn-link">전체 켜기/끄기</button>
-          </div>
+            <button id="btnToggleAllLayers" type="button" class="btn-link">전체 켜기/끄기</button>
+          </summary>
           <div id="layerList" class="layer-list"></div>
-        </section>
+        </details>
       </aside>
 
       <!-- Center CAD Canvas -->
       <section class="viewport-wrap" id="dropZone">
         <canvas id="cadCanvas"></canvas>
 
-        <!-- Mode floating banner -->
         <div class="mode-banner" id="modeBanner">
-          도형을 클릭하면 가장 적합한 A4/A3 도곽이 자동으로 그려집니다.
+          도형을 클릭하면 가장 적합한 A4/A3 도곽이 자동으로 그려집니다. (우클릭 드래그: 이동 · 휠: 확대/축소)
         </div>
 
-        <!-- Drop overlay -->
         <div class="drop-overlay hidden" id="dropOverlay">
           <div class="drop-card">
             <div class="drop-icon">📐</div>
             <div class="drop-title">여기에 DWG 또는 DXF 파일을 놓으세요</div>
-            <div class="drop-sub">ODA 변환기를 통해 DWG를 자동으로 분석합니다</div>
+            <div class="drop-sub">도면은 PC 안에서 바로 분석됩니다</div>
           </div>
         </div>
 
-        <!-- Loading overlay -->
         <div class="loading-overlay hidden" id="loadingOverlay">
           <div class="spinner"></div>
-          <div id="loadingText">DWG 도면을 변환하고 분석하는 중...</div>
+          <div id="loadingText">도면을 분석하는 중...</div>
         </div>
 
-        <!-- Empty welcome card -->
         <div class="welcome-card" id="welcomeCard">
-          <h2>지저분한 도면, 클릭 한 번으로 A4/A3 도곽 정리 &amp; 출력</h2>
+          <h2>지저분한 도면, 클릭 한 번으로 A4/A3 도곽 정리 &amp; 선명 출력</h2>
           <ol class="welcome-steps">
-            <li><strong>DWG / DXF 불러오기</strong> — 드래그&amp;드롭 또는 상단 버튼</li>
-            <li><strong>도형 클릭</strong> — 크기와 비율에 맞는 A4/A3 도곽과 표준 축척 자동 생성</li>
-            <li><strong>합치기(+) / 떨구기(-)</strong> — 근접 거리 슬라이더와 클릭·드래그로 같은 형상은 합치고 다른 형상은 떨구기</li>
-            <li><strong>표제란 자동 기입</strong> — 출력날짜, 도면이름, 축척, 도면번호 자동 입력</li>
-            <li><strong>벡터 PDF 저장 및 인쇄</strong> — 깔끔하게 정리된 도면 바로 출력</li>
+            <li><strong>도면 열기</strong> — DWG 또는 DXF 파일 드래그&amp;드롭</li>
+            <li><strong>도형 클릭 (1)</strong> — A4/A3 용지·방향·최대 크기 도곽 자동 생성</li>
+            <li><strong>합치기 (2) / 떨구기 (3) / 분리 (4)</strong> — 가까운 형상 정리</li>
+            <li><strong>표제란 &amp; 주석란 자동 기입</strong> — 품명·품번·재질·두께·수량·가공 주석 자동 추출</li>
+            <li><strong>300 DPI 선명 출력</strong> — A4·A3 모두 깨짐 없이 컬러/흑백 출력</li>
           </ol>
           <div class="welcome-actions">
-            <label for="fileInput" class="btn btn-primary btn-lg">📂 내 DWG 파일 열기</label>
-            <button id="btnWelcomeSample" class="btn btn-secondary btn-lg">🧪 샘플 도면으로 바로 체험하기</button>
+            <label for="fileInput" class="btn btn-primary btn-lg">📂 내 DWG / DXF 열기</label>
+            <button id="btnWelcomeSample" class="btn btn-secondary btn-lg">🧪 샘플 도면 체험</button>
           </div>
         </div>
 
-        <!-- Bottom Status Bar -->
         <div class="statusbar">
           <span id="statusCoord">X: 0.0, Y: 0.0</span>
           <span id="statusZoom">줌: 100%</span>
           <span id="statusEntities">객체: 0</span>
-          <span id="statusOda" class="oda-badge">ODA 확인 중...</span>
+          <span id="statusOda" class="oda-badge">준비 중...</span>
         </div>
       </section>
 
-      <!-- Right Panel: Frame Settings & Title Block -->
+      <!-- Right Panel: Frame Settings, Title Block & Notes, Clean Output -->
       <aside class="sidebar sidebar-right">
         <div id="noSheetSelected" class="empty-panel">
           <div class="empty-icon">📐</div>
@@ -182,15 +171,15 @@
         </div>
 
         <div id="sheetInspector" class="hidden">
-          <!-- Paper & Scale -->
+          <!-- 1. Paper & Scale -->
           <section class="panel-section">
             <div class="section-header">
-              <h3>도곽 용지 &amp; 축척</h3>
+              <h3>용지 &amp; 축척</h3>
               <span class="badge badge-info" id="activeEntityCount">0개 요소</span>
             </div>
 
             <div class="form-row">
-              <label>용지 크기</label>
+              <label>용지</label>
               <div class="seg-control" id="paperSeg">
                 <button data-val="auto">자동</button>
                 <button data-val="A4">A4</button>
@@ -208,7 +197,7 @@
             </div>
 
             <div class="form-row">
-              <label>축척 방식</label>
+              <label>축척</label>
               <div class="seg-control" id="scaleModeSeg">
                 <button data-val="fit">최대 맞춤</button>
                 <button data-val="standard">표준 축척</button>
@@ -216,8 +205,8 @@
               </div>
             </div>
 
-            <div class="form-row" id="manualScaleRow">
-              <label>축척 (1 : N)</label>
+            <div class="form-row hidden" id="manualScaleRow">
+              <label>직접 입력</label>
               <div class="inline-field">
                 <span class="prefix">1 :</span>
                 <input type="number" id="inputManualScale" step="0.5" min="0.1" value="10" />
@@ -235,7 +224,7 @@
             </div>
 
             <div class="nudge-row">
-              <span>도형 위치 미세이동:</span>
+              <span>도형 미세 이동:</span>
               <div class="nudge-btns">
                 <button data-dx="-5" data-dy="0" title="왼쪽 5mm">◀</button>
                 <button data-dx="0" data-dy="5" title="위 5mm">▲</button>
@@ -246,19 +235,19 @@
             </div>
           </section>
 
-          <!-- Title Block Info -->
+          <!-- 2. Title Block & Sheet-Metal Notes -->
           <section class="panel-section">
             <div class="section-header">
-              <h3>표제란 &amp; 판금 사양 (자동 추출)</h3>
+              <h3>표제란 &amp; 주석란</h3>
             </div>
             <div class="field">
               <label for="metaTitle">도면이름 / 품명</label>
-              <input type="text" id="metaTitle" placeholder="예: COIN SELECTOR BLACK BKT" />
+              <input type="text" id="metaTitle" placeholder="예: SETUP PANEL" />
             </div>
             <div class="field-grid-2">
               <div class="field">
                 <label for="metaDrawingNo">도면번호 / 품번</label>
-                <input type="text" id="metaDrawingNo" placeholder="MBH20MEP064" />
+                <input type="text" id="metaDrawingNo" placeholder="MBH20MEP022" />
               </div>
               <div class="field">
                 <label for="metaDate">출력날짜</label>
@@ -268,11 +257,11 @@
             <div class="field-grid-2">
               <div class="field">
                 <label for="metaMaterial">재질 (MAT.)</label>
-                <input type="text" id="metaMaterial" placeholder="CR / GI / SUS / AL" />
+                <input type="text" id="metaMaterial" placeholder="CR / GI / SUS / MDF" />
               </div>
               <div class="field">
                 <label for="metaThickness">두께 (T)</label>
-                <input type="text" id="metaThickness" placeholder="1.2T / 1.6T" />
+                <input type="text" id="metaThickness" placeholder="1.2T / 15T" />
               </div>
             </div>
             <div class="field-grid-2">
@@ -292,7 +281,7 @@
             <div class="field-grid-3">
               <div class="field">
                 <label for="metaAuthor">작성</label>
-                <input type="text" id="metaAuthor" placeholder="홍길동" />
+                <input type="text" id="metaAuthor" placeholder="설계팀" />
               </div>
               <div class="field">
                 <label for="metaChecker">검토</label>
@@ -304,77 +293,77 @@
               </div>
             </div>
 
-            <!-- Sheet-metal Notes Box -->
             <div class="field">
-              <label for="metaNotes">주석란 / 가공 특기사항 (도면 좌측 하단 기재)</label>
-              <textarea id="metaNotes" rows="4" placeholder="• 일반공차 ±0.2mm / 절곡각도 ±1°&#10;• 용접 후 비드 사상&#10;• 버(Burr) 제거"></textarea>
+              <label for="metaNotes">주석란 / 가공 특기사항 (도면 좌측 하단)</label>
+              <textarea id="metaNotes" rows="3" placeholder="• 일반공차 ±0.2mm / 절곡각도 ±1°&#10;• 가공 후 버(Burr) 제거"></textarea>
             </div>
             <div class="note-chips" id="noteChips">
-              <button type="button" data-note="• 일반공차: ±0.2mm / 절곡각도: ±1°">+ 일반공차/절곡</button>
+              <button type="button" data-note="• 일반공차: ±0.2mm / 절곡각도: ±1°">+ 일반공차</button>
               <button type="button" data-note="• 가공 후 버(Burr) 및 날카로운 모서리 제거">+ 버 제거</button>
-              <button type="button" data-note="• 용접 후 비드 사상 및 변형 교정">+ 용접/사상</button>
-              <button type="button" data-note="• 탭/스탠드볼트 지정 부위 도장 마스킹 필수">+ 도장마스킹</button>
+              <button type="button" data-note="• 용접 후 비드 사상 및 변형 교정">+ 용접사상</button>
+              <button type="button" data-note="• 탭/스탠드볼트 지정 부위 도장 마스킹 필수">+ 마스킹</button>
               <button type="button" data-note="• 절곡 내측 R은 판두께 기준 (R=T)">+ 절곡 R=T</button>
-              <button type="button" data-note="• 스탠드볼트/오프·버링탭 수직도 및 나사산 확인">+ 체결부 확인</button>
+              <button type="button" data-note="• 스탠드볼트/오프·버링탭 수직도 확인">+ 체결부</button>
             </div>
 
             <button id="btnApplyCommonMeta" class="btn btn-sm btn-secondary full-width">
-              📋 프로젝트·작성자·날짜·공통 주석 전체 도곽 일괄 적용
+              📋 프로젝트·작성자·날짜·주석 전체 일괄 적용
             </button>
           </section>
 
-          <!-- Output Options -->
+          <!-- 3. Clean Output Section -->
           <section class="panel-section">
             <div class="section-header">
               <h3>출력 설정</h3>
             </div>
             <div class="field">
-              <label for="selectColorMode">출력 선명도 / 색상</label>
+              <label for="selectColorMode">출력 색상</label>
               <select id="selectColorMode">
-                <option value="clarity">컬러 강조 (잉크젯/컬러/PDF 권장 · 형상 검정 · 치수 파랑 · 주석 빨강)</option>
-                <option value="mono">흑백 순수 검정 (흑백 레이저 프린터 권장)</option>
-                <option value="darkened">컬러 (밝은 선 어둡게 자동 보정)</option>
-                <option value="original">원본 레이어 색상 유지</option>
+                <option value="clarity">🎨 컬러 강조 (형상 검정 · 치수 파랑 · 주석 빨강)</option>
+                <option value="mono">⬛ 흑백 순수 검정 (흑백 프린터용)</option>
+                <option value="darkened">원본색 어둡게 보정</option>
+                <option value="original">원본 레이어 색상</option>
               </select>
             </div>
             <div class="field-grid-2">
               <div class="field">
-                <label for="selectTextScale">주석/치수 글자 크기</label>
+                <label for="selectTextScale">주석 글자 크기</label>
                 <select id="selectTextScale">
                   <option value="1.0">기본 (1.0x)</option>
-                  <option value="1.25" selected>크게 (1.25x · 권장)</option>
+                  <option value="1.25" selected>크게 (1.25x)</option>
                   <option value="1.5">매우 크게 (1.5x)</option>
-                  <option value="1.75">최대 강조 (1.75x)</option>
+                  <option value="1.75">최대 (1.75x)</option>
                 </select>
               </div>
               <div class="field">
                 <label for="selectLineBoost">형상선 굵기</label>
                 <select id="selectLineBoost">
                   <option value="0.85">가늘게</option>
-                  <option value="1.05" selected>선명하게 (권장)</option>
-                  <option value="1.35">굵게 강조</option>
+                  <option value="1.05" selected>선명 (권장)</option>
+                  <option value="1.35">굵게</option>
                 </select>
               </div>
             </div>
             <label class="checkbox-row">
               <input type="checkbox" id="chkZones" checked />
-              <span>도곽 구역 눈금선 (1-4 / A-D) 표시</span>
+              <span>도곽 구역 눈금선 (1-6 / A-D) 표시</span>
             </label>
+
             <div class="btn-stack">
               <button id="btnExportCurrentPdf" class="btn btn-primary full-width">
-                🖨 현재 도곽 미리보기 / 인쇄
+                🖨 미리보기 &amp; 출력하기
               </button>
-              <div class="btn-grid-2">
-                <button id="btnDownloadCurrentPng" class="btn btn-sm btn-success" title="300 DPI 초고해상도 PNG 이미지 저장 (A3: 4961×3508px · A3 인쇄 권장)">
-                  🖼️ 300DPI PNG
+              <div class="btn-grid-3">
+                <button id="btnDownloadCurrentPng" class="btn btn-sm btn-success" title="A3/A4 가장 선명한 300 DPI PNG 저장">
+                  🖼️ PNG
                 </button>
-                <button id="btnDownloadCurrentPdf" class="btn btn-sm btn-secondary">
-                  ⬇ PDF 저장
+                <button id="btnDownloadCurrentPdf" class="btn btn-sm btn-secondary" title="보관/공유용 PDF 저장">
+                  📄 PDF
+                </button>
+                <button id="btnDownloadCurrentDxf" class="btn btn-sm btn-secondary" title="도곽 포함 DXF 저장">
+                  📐 DXF
                 </button>
               </div>
-              <button id="btnDownloadCurrentDxf" class="btn btn-sm btn-secondary full-width">
-                📐 정리된 도곽 DXF 저장
-              </button>
               <button id="btnDeleteActiveSheet" class="btn btn-sm btn-danger-outline full-width">
                 🗑 이 도곽 삭제
               </button>
@@ -385,32 +374,44 @@
     </main>
   </div>
 
-  <!-- Print Preview Modal -->
+  <!-- Clean, Focused Print Preview Modal -->
   <div id="printModal" class="modal hidden">
     <div class="modal-backdrop" data-close="printModal"></div>
     <div class="modal-dialog modal-xl">
       <div class="modal-header">
-        <h3 id="printModalTitle">도면 출력 미리보기 (벡터 PDF)</h3>
+        <h3 id="printModalTitle">도면 출력 미리보기 (300 DPI)</h3>
         <div class="modal-actions">
-          <select id="modalColorMode" class="btn btn-secondary" style="font-weight:600;padding:5px 8px;" title="프린터 종류에 맞게 즉시 전환">
-            <option value="mono">⬛ 흑백 순수 검정 (선 깨짐 방지)</option>
-            <option value="clarity">🎨 컬러 강조 (컬러/PDF)</option>
+          <select id="modalColorMode" class="btn btn-secondary modal-select" title="출력 색상 즉시 전환">
+            <option value="clarity">🎨 컬러 강조</option>
+            <option value="mono">⬛ 흑백 검정</option>
           </select>
-          <button id="btnBrowserPrint" class="btn btn-primary">🖨 바로 인쇄 (300DPI)</button>
-          <button id="btnModalDownloadPng" class="btn btn-success" title="A3/A4 원본 300DPI PNG 저장 — A3 잉크젯 가장 선명함 (전체 일괄 저장 지원)">🖼️ 300DPI PNG 저장 (A3 권장)</button>
-          <button id="btnModalDownloadPdf" class="btn btn-secondary">⬇ PDF 저장</button>
-          <button id="btnOpenPdfTab" class="btn btn-secondary" title="새 탭의 기본 PDF 뷰어에서 열기">↗ 새 탭 PDF</button>
-          <button id="btnWindowsDirectPrint" class="btn btn-secondary">⚡ 기본 프린터 즉시 출력</button>
+          <!-- Local mode: 1-click Windows Native Photo Print (zero browser A3 bug!) -->
+          <button id="btnNativeWindowsPrint" class="btn btn-success hidden" title="크롬/엣지를 거치지 않고 Windows 사진 인쇄 창으로 바로 보냅니다 (A3/A4 깨짐 없음)">
+            🖨 Windows 선명 인쇄 (A3/A4 권장)
+          </button>
+          <!-- Web mode: primary crisp A3/A4 PNG download (supports batch!) -->
+          <button id="btnModalDownloadPng" class="btn btn-success" title="300 DPI 고해상도 PNG 저장 후 Windows 사진 뷰어에서 인쇄 (A3 깨짐 없음)">
+            🖼️ 300DPI 이미지 저장 (A3 권장)
+          </button>
+          <button id="btnBrowserPrint" class="btn btn-primary" title="브라우저 인쇄 창 열기 (A4 바로 인쇄용)">
+            🖨 브라우저 인쇄
+          </button>
+          <button id="btnModalDownloadPdf" class="btn btn-secondary" title="보관·공유용 PDF 저장">
+            📄 PDF 저장
+          </button>
           <button class="btn btn-icon" data-close="printModal">✕</button>
         </div>
       </div>
+      <div id="printTipBar" class="print-tip-bar">
+        💡 <strong>A3 선명 출력 팁:</strong> Edge/Chrome 자체 인쇄에서 A3가 깨질 경우, <strong>[🖼️ 300DPI 이미지 저장]</strong>을 눌러 저장된 PNG를 <strong>Windows 사진 뷰어</strong>에서 인쇄하시면 A4와 동일한 최고 화질로 출력됩니다.
+      </div>
       <div class="modal-body">
-        <iframe id="pdfPreviewFrame" title="PDF 출력 미리보기"></iframe>
+        <iframe id="pdfPreviewFrame" title="도면 출력 미리보기"></iframe>
       </div>
     </div>
   </div>
 
-  <!-- Settings Modal -->
+  <!-- Settings Modal (Local ODA only) -->
   <div id="settingsModal" class="modal hidden">
     <div class="modal-backdrop" data-close="settingsModal"></div>
     <div class="modal-dialog modal-sm">
@@ -420,8 +421,7 @@
       </div>
       <div class="modal-body pad">
         <p class="help-text">
-          DWG 파일을 직접 불러오려면 무료 <strong>ODA File Converter</strong> 경로가 필요합니다.
-          (자동으로 감지되지 않은 경우에만 수정하세요.)
+          로컬 모드에서 DWG 파일을 열려면 <strong>ODA File Converter</strong> 경로가 필요합니다.
         </p>
         <div class="field">
           <label for="inputOdaPath">ODAFileConverter.exe 경로</label>
@@ -436,7 +436,6 @@
     </div>
   </div>
 
-  <!-- Toast Notification -->
   <div id="toast" class="toast hidden"></div>
 
   <script src="./vendor/jspdf/jspdf.umd.min.js"></script>

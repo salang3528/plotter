@@ -186,12 +186,12 @@
     btnDeleteActiveSheet: $("btnDeleteActiveSheet"),
     printModal: $("printModal"),
     printModalTitle: $("printModalTitle"),
+    printTipBar: $("printTipBar"),
     modalColorMode: $("modalColorMode"),
     pdfPreviewFrame: $("pdfPreviewFrame"),
+    btnNativeWindowsPrint: $("btnNativeWindowsPrint"),
     btnBrowserPrint: $("btnBrowserPrint"),
-    btnOpenPdfTab: $("btnOpenPdfTab"),
     btnModalDownloadPng: $("btnModalDownloadPng"),
-    btnWindowsDirectPrint: $("btnWindowsDirectPrint"),
     btnModalDownloadPdf: $("btnModalDownloadPdf"),
     settingsModal: $("settingsModal"),
     inputOdaPath: $("inputOdaPath"),
@@ -1998,7 +1998,9 @@
     invalidateBase();
   });
 
-  els.btnToggleAllLayers.addEventListener("click", () => {
+  els.btnToggleAllLayers.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
     if (!state.doc) return;
     if (state.visibleLayers.size === state.doc.layers.length) {
       state.visibleLayers.clear();
@@ -2491,8 +2493,7 @@
   });
 
   function printVectorCleanly() {
-    if (state.backendMode !== "local" && state.previewHtml) {
-      // Open clean top-level 300-DPI PNG print sheet -> prints with exact A3/A4 photo-viewer sharpness!
+    if (state.previewHtml) {
       const w = window.open("", "_blank");
       if (w) {
         w.document.open();
@@ -2514,25 +2515,44 @@
   }
 
   els.btnBrowserPrint.addEventListener("click", printVectorCleanly);
-  if (els.btnOpenPdfTab) {
-    els.btnOpenPdfTab.addEventListener("click", async () => {
-      if (state.backendMode === "local") {
-        if (state.previewBlobUrl) window.open(state.previewBlobUrl, "_blank");
-        return;
-      }
-      if (!state.previewSheets?.length) return;
-      setLoading(true, "300 DPI PDF 생성 중...");
+
+  // Local Windows Mode: 1-Click Windows Native Photo Print (300 DPI PNG -> bypasses Chrome/Edge A3 bug completely!)
+  if (els.btnNativeWindowsPrint) {
+    els.btnNativeWindowsPrint.addEventListener("click", async () => {
+      const list = state.previewSheets?.length ? state.previewSheets : (getActiveSheet() ? [getActiveSheet()] : []);
+      if (!list.length) return;
+      setLoading(true, `300 DPI 고해상도 인쇄 이미지 생성 중 (${list.length}장)...`);
       try {
-        await new Promise((r) => setTimeout(r, 20));
-        const pdfBlob = await window.CadClientEngine.renderSheetsToImagePdfBlob(state.entitiesById, state.previewSheets, {
-          colorMode: els.selectColorMode.value,
-          textScale: Number(els.selectTextScale.value) || 1.25,
-          lineBoost: Number(els.selectLineBoost.value) || 1.05,
-          showZones: els.chkZones.checked,
+        const images = [];
+        for (let i = 0; i < list.length; i++) {
+          const s = list[i];
+          await new Promise((r) => setTimeout(r, 20));
+          const canvas = window.CadClientEngine.renderSheetToHighResCanvas(
+            state.entitiesById,
+            s,
+            i + 1,
+            list.length,
+            {
+              colorMode: els.selectColorMode.value,
+              textScale: Number(els.selectTextScale.value) || 1.25,
+              lineBoost: Number(els.selectLineBoost.value) || 1.05,
+              showZones: els.chkZones.checked,
+              dpi: 300,
+            }
+          );
+          images.push({
+            name: `${String(i + 1).padStart(2, "0")}_${s.drawingNo}_${s.title}_${s.paper}.png`,
+            dataUrl: canvas.toDataURL("image/png"),
+          });
+        }
+        const res = await fetch("/api/print/native-png", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ images }),
         });
-        if (state.previewBlobUrl) URL.revokeObjectURL(state.previewBlobUrl);
-        state.previewBlobUrl = URL.createObjectURL(pdfBlob);
-        window.open(state.previewBlobUrl, "_blank");
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || "Windows 인쇄 호출 실패");
+        showToast(data.message, 4500);
       } catch (err) {
         alert(err.message);
       } finally {
@@ -2540,28 +2560,6 @@
       }
     });
   }
-
-  els.btnWindowsDirectPrint.addEventListener("click", async () => {
-    if (!state.previewSheets.length) return;
-    try {
-      const res = await fetch("/api/print/windows", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          sheets: state.previewSheets,
-          colorMode: els.selectColorMode.value,
-          textScale: Number(els.selectTextScale.value) || 1.25,
-          lineBoost: Number(els.selectLineBoost.value) || 1.05,
-          showZones: els.chkZones.checked,
-        }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || "직접 출력 실패");
-      showToast(data.message);
-    } catch (err) {
-      alert(err.message);
-    }
-  });
 
   els.btnModalDownloadPdf.addEventListener("click", async () => {
     if (state.backendMode === "local") {
@@ -2655,18 +2653,28 @@
         state.backendMode = "local";
         if (status.today) state.today = status.today;
         updateOdaBadge(status);
+        // Show 1-click Windows Native Photo Print button & ODA settings in local mode
+        els.btnSettings.classList.remove("hidden");
+        if (els.btnNativeWindowsPrint) els.btnNativeWindowsPrint.classList.remove("hidden");
+        if (els.btnModalDownloadPng) {
+          els.btnModalDownloadPng.classList.remove("btn-success");
+          els.btnModalDownloadPng.classList.add("btn-secondary");
+          els.btnModalDownloadPng.textContent = "🖼️ PNG 저장";
+        }
+        if (els.printTipBar) {
+          els.printTipBar.innerHTML =
+            "💡 <strong>로컬 직출력 모드:</strong> <strong>[🖨 Windows 선명 인쇄]</strong>를 누르면 Edge/Chrome을 거치지 않고 Windows 기본 사진 인쇄 창이 바로 열려 A3·A4 모두 최고 화질로 출력됩니다.";
+        }
         return;
       }
     } catch (_) {}
 
     // Pure-browser static mode (Netlify)
     state.backendMode = "browser";
-    els.statusOda.textContent = "✓ 웹 독립 실행 모드 (DWG WASM · 벡터 PDF 지원)";
+    els.statusOda.textContent = "✓ 웹 독립 실행 모드 (DWG · DXF · 300DPI 출력)";
     els.statusOda.className = "oda-badge ok";
     els.btnSettings.classList.add("hidden");
-    els.btnWindowsDirectPrint.classList.add("hidden");
-    els.btnBrowserPrint.textContent = "🖨 바로 인쇄 (300DPI)";
-    els.btnModalDownloadPdf.textContent = "⬇ PDF 저장";
+    if (els.btnNativeWindowsPrint) els.btnNativeWindowsPrint.classList.add("hidden");
   }
 
   init();

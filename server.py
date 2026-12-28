@@ -1,9 +1,11 @@
 """Local Tornado web server for DWG Auto-Frame & Plotter (도곽 프로)."""
 from __future__ import annotations
 
+import base64
 import datetime
 import json
 import os
+import subprocess
 import tempfile
 import threading
 import urllib.parse
@@ -274,6 +276,58 @@ class DirectPrintHandler(BaseApiHandler):
             self.write_json({"error": f"직접 인쇄 실패 (PDF 기본 뷰어 미연결 등): {exc}. 브라우저 인쇄 버튼을 사용해 주세요."}, status=500)
 
 
+class NativePngPrintHandler(BaseApiHandler):
+    """Receive crisp 300-DPI PNG image(s) from the UI and print via Windows native Photo Print (bypasses Chrome/Edge A3 bug!)."""
+
+    def post(self) -> None:
+        body = self.read_json()
+        images = body.get("images") or []
+        if not images:
+            self.write_json({"error": "인쇄할 이미지 데이터가 없습니다."}, status=400)
+            return
+
+        if os.name != "nt":
+            self.write_json({"error": "Windows 직접 인쇄는 Windows 환경에서만 지원됩니다."}, status=400)
+            return
+
+        try:
+            batch_dir = WORK_DIR / f"print_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+            batch_dir.mkdir(parents=True, exist_ok=True)
+            saved_paths: list[str] = []
+
+            for idx, item in enumerate(images, start=1):
+                data_url = str(item.get("dataUrl", ""))
+                if "," in data_url:
+                    data_url = data_url.split(",", 1)[1]
+                raw_bytes = base64.b64decode(data_url)
+                name = str(item.get("name") or f"sheet_{idx:02d}.png")
+                safe = "".join(c for c in name if c not in r'\/:*?"<>|').strip() or f"sheet_{idx:02d}.png"
+                if not safe.lower().endswith(".png"):
+                    safe += ".png"
+                out_path = batch_dir / safe
+                with open(out_path, "wb") as f:
+                    f.write(raw_bytes)
+                saved_paths.append(str(out_path))
+
+            if len(saved_paths) == 1:
+                # Opens Windows native Photo Print Wizard directly (exact same crisp A3/A4 color quality as Photo Viewer!)
+                os.startfile(saved_paths[0], "print")
+                self.write_json({
+                    "ok": True,
+                    "message": "Windows 사진 인쇄 창을 열었습니다! (A3/A4 컬러 선명 출력)",
+                })
+            else:
+                # For multi-sheet batch, open folder in Explorer so user can Ctrl+A -> Print all sheets together
+                subprocess.Popen(["explorer", str(batch_dir)])
+                os.startfile(saved_paths[0], "print")
+                self.write_json({
+                    "ok": True,
+                    "message": f"총 {len(saved_paths)}장을 저장하고 Windows 사진 인쇄 창과 폴더를 열었습니다.",
+                })
+        except Exception as exc:
+            self.write_json({"error": f"Windows 직접 인쇄 오류: {exc}"}, status=500)
+
+
 def make_app() -> tornado.web.Application:
     return tornado.web.Application(
         [
@@ -286,6 +340,7 @@ def make_app() -> tornado.web.Application:
             (r"/api/export/pdf", ExportPdfHandler),
             (r"/api/export/dxf", ExportDxfHandler),
             (r"/api/print/windows", DirectPrintHandler),
+            (r"/api/print/native-png", NativePngPrintHandler),
             (r"/static/(.*)", tornado.web.StaticFileHandler, {"path": str(STATIC_DIR)}),
             (r"/(.*\.(?:css|js|wasm|png|svg|ico))", tornado.web.StaticFileHandler, {"path": str(STATIC_DIR)}),
         ],

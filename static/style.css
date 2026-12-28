@@ -328,6 +328,45 @@ html, body, #app {
   gap: 6px;
 }
 
+.btn-grid-3 {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 5px;
+}
+
+.layers-details summary {
+  list-style: none;
+  cursor: pointer;
+}
+.layers-details summary::-webkit-details-marker {
+  display: none;
+}
+.layers-details summary h3::before {
+  content: "▸ ";
+  color: var(--text-muted);
+}
+.layers-details[open] summary h3::before {
+  content: "▾ ";
+}
+.layers-details .layer-list {
+  max-height: 150px;
+  margin-top: 6px;
+}
+
+.modal-select {
+  font-weight: 600;
+  padding: 5px 8px;
+}
+
+.print-tip-bar {
+  background: rgba(16, 185, 129, 0.14);
+  border-bottom: 1px solid rgba(16, 185, 129, 0.35);
+  color: #a7f3d0;
+  padding: 8px 16px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
 .btn-stack {
   display: flex;
   flex-direction: column;

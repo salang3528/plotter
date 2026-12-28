@@ -2431,6 +2431,7 @@
     renderSheetsToVectorPrintHtml,
     renderSheetsToVectorPdfBlob,
     renderSheetsToCrispPrintHtml,
+    renderSheetToHighResCanvas,
     renderSheetToPngBlob,
     renderSheetsToImagePdfBlob,
     exportSheetToDxfInBrowser,
