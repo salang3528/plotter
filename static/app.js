@@ -124,7 +124,43 @@
     btnWelcomeSample: $("btnWelcomeSample"),
     btnAutoAll: $("btnAutoAll"),
     btnUndo: $("btnUndo"),
+    btnRedo: $("btnRedo"),
     btnFit: $("btnFit"),
+    tabFrame: $("tabFrame"),
+    tabEdit: $("tabEdit"),
+    frameModeGroup: $("frameModeGroup"),
+    frameToolsDivider: $("frameToolsDivider"),
+    cadRibbon: $("cadRibbon"),
+    cadInspector: $("cadInspector"),
+    cadSelCount: $("cadSelCount"),
+    cadCutLenBox: $("cadCutLenBox"),
+    cadCutLenVal: $("cadCutLenVal"),
+    cadRotInput: $("cadRotInput"),
+    btnCadRotCustom: $("btnCadRotCustom"),
+    btnCadMirrorH: $("btnCadMirrorH"),
+    btnCadMirrorV: $("btnCadMirrorV"),
+    chkMirrorKeep: $("chkMirrorKeep"),
+    cadScaleInput: $("cadScaleInput"),
+    btnCadScaleApply: $("btnCadScaleApply"),
+    btnCadDeleteSel: $("btnCadDeleteSel"),
+    cadTextEditSection: $("cadTextEditSection"),
+    cadEditTextVal: $("cadEditTextVal"),
+    cadEditTextH: $("cadEditTextH"),
+    cadEditTextRot: $("cadEditTextRot"),
+    btnCadApplyText: $("btnCadApplyText"),
+    cadStyleRole: $("cadStyleRole"),
+    cadStyleLine: $("cadStyleLine"),
+    cadColorSwatches: $("cadColorSwatches"),
+    btnCadApplyStyle: $("btnCadApplyStyle"),
+    cadDefaultTextH: $("cadDefaultTextH"),
+    cadOffsetDist: $("cadOffsetDist"),
+    cadQuickDia: $("cadQuickDia"),
+    btnCadAddExactCircle: $("btnCadAddExactCircle"),
+    cadMeasureBox: $("cadMeasureBox"),
+    btnCadOsnap: $("btnCadOsnap"),
+    btnCadOrtho: $("btnCadOrtho"),
+    btnExportFullDxf: $("btnExportFullDxf"),
+    btnExportFullDwg: $("btnExportFullDwg"),
     btnTheme: $("btnTheme"),
     btnHideExcluded: $("btnHideExcluded"),
     btnSettings: $("btnSettings"),
@@ -862,6 +898,12 @@
       let lw;
       const role = e.role || "geometry";
       const roleColor = () => {
+        if (e.customColor || e.layer === "REVCLOUD") {
+          const c = (e.color || "").toLowerCase();
+          if (!state.darkBg && (c === "#f8fafc" || c === "#ffffff" || c === "#e2e8f0")) return "#000000";
+          if (state.darkBg && (c === "#000000" || c === "#0f172a")) return "#f8fafc";
+          return e.color;
+        }
         if (role === "dim") return state.darkBg ? "#60a5fa" : "#2563eb";
         if (role === "note") return state.darkBg ? "#fde047" : "#991b1b";
         if (role === "dim_text") return state.darkBg ? "#e0f2fe" : "#0f172a";
@@ -976,6 +1018,12 @@
     ctx.drawImage(baseCanvas, 0, 0, w, h);
 
     if (!state.doc) return;
+
+    // Draw CAD Editor overlay when in CAD Edit tab
+    if (cadEditor && cadEditor.active) {
+      cadEditor.drawOverlay(ctx);
+      return;
+    }
 
     // Draw hover highlight overlay (batched)
     const hoverSet = state.pointer.hoverIds;
@@ -1366,12 +1414,22 @@
     state.pointer.lastSx = sx;
     state.pointer.lastSy = sy;
 
-    if (e.button === 1 || e.button === 2 || state.mode === "pan") {
+    if (e.button === 1 || e.button === 2 || (!cadEditor.active && state.mode === "pan")) {
       state.pointer.isPanning = true;
       canvas.style.cursor = "grabbing";
     } else if (e.button === 0) {
       state.pointer.isBoxSelecting = false;
+      if (cadEditor.active) {
+        cadEditor.dragBox = null;
+      }
     }
+  });
+
+  canvas.addEventListener("dblclick", (e) => {
+    if (!state.doc || !cadEditor.active) return;
+    const [sx, sy] = getCanvasPos(e);
+    const [wx, wy] = screenToWorld(sx, sy);
+    cadEditor.handleDoubleClick(wx, wy);
   });
 
   window.addEventListener("mousemove", (e) => {
@@ -1390,6 +1448,20 @@
       state.pointer.lastSx = sx;
       state.pointer.lastSy = sy;
       invalidateBase();
+      return;
+    }
+
+    if (cadEditor.active) {
+      const isDraggingBox = state.pointer.isDown && state.pointer.button === 0 &&
+        Math.hypot(sx - state.pointer.startSx, sy - state.pointer.startSy) > 6 &&
+        ["select", "erase", "rect", "revcloud"].includes(cadEditor.tool);
+      if (isDraggingBox) {
+        state.pointer.isBoxSelecting = true;
+        cadEditor.dragBox = { x0: state.pointer.startSx, y0: state.pointer.startSy, x1: sx, y1: sy };
+      }
+      if (e.target === canvas || isDraggingBox) {
+        cadEditor.handleMouseMove(sx, sy, wx, wy, isDraggingBox);
+      }
       return;
     }
 
@@ -1425,7 +1497,15 @@
       const [wx0, wy0] = screenToWorld(state.pointer.startSx, state.pointer.startSy);
       const [wx1, wy1] = screenToWorld(sx, sy);
 
-      if (state.pointer.isBoxSelecting) {
+      if (cadEditor.active) {
+        if (state.pointer.isBoxSelecting && cadEditor.dragBox) {
+          cadEditor.dragBox = null;
+          cadEditor.handleBoxSelect(wx0, wy0, wx1, wy1, e.shiftKey);
+        } else {
+          cadEditor.dragBox = null;
+          cadEditor.handleClick(wx1, wy1, e.shiftKey);
+        }
+      } else if (state.pointer.isBoxSelecting) {
         handleBoxAction(wx0, wy0, wx1, wy1);
       } else {
         handleClickAction(wx1, wy1);
@@ -1648,7 +1728,42 @@
     if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
       e.preventDefault();
-      performUndo();
+      if (cadEditor.active) cadEditor.undo();
+      else performUndo();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
+      e.preventDefault();
+      if (cadEditor.active) cadEditor.redo();
+      return;
+    }
+    if (cadEditor.active) {
+      const k = e.key.toLowerCase();
+      if (e.key === "Delete" || e.key === "Backspace") {
+        e.preventDefault();
+        cadEditor.deleteSelected();
+      } else if (e.key === "F3") {
+        e.preventDefault();
+        cadEditor.osnap = !cadEditor.osnap;
+        els.btnCadOsnap.classList.toggle("active", cadEditor.osnap);
+        showToast(cadEditor.osnap ? "객체 스냅(OSNAP) 켜짐" : "객체 스냅(OSNAP) 꺼짐");
+      } else if (e.key === "F8") {
+        e.preventDefault();
+        cadEditor.ortho = !cadEditor.ortho;
+        els.btnCadOrtho.classList.toggle("active", cadEditor.ortho);
+        showToast(cadEditor.ortho ? "직교 모드(Ortho) 켜짐" : "직교 모드(Ortho) 꺼짐");
+      } else if (e.key === "Escape") {
+        cadEditor.stepPoints = [];
+        cadEditor.offsetTarget = null;
+        cadEditor.setTool("select");
+      } else if (k === "v") cadEditor.setTool("select");
+      else if (k === "l") cadEditor.setTool("line");
+      else if (k === "m") cadEditor.setTool("move");
+      else if (k === "c") cadEditor.setTool("copy");
+      else if (k === "t") cadEditor.setTool("text");
+      else if (k === "d") cadEditor.setTool("dim");
+      else if (k === "o") cadEditor.setTool("offset");
+      else if (k === "f" && state.doc) fitCameraToBounds(state.doc.bounds);
       return;
     }
     if (e.key === "1") setMode("select");
@@ -2014,7 +2129,15 @@
   // =========================================================================
   // Toolbar Extra Buttons
   // =========================================================================
-  els.btnUndo.addEventListener("click", performUndo);
+  els.btnUndo.addEventListener("click", () => {
+    if (cadEditor.active) cadEditor.undo();
+    else performUndo();
+  });
+  if (els.btnRedo) {
+    els.btnRedo.addEventListener("click", () => {
+      if (cadEditor.active) cadEditor.redo();
+    });
+  }
   els.btnFit.addEventListener("click", () => {
     if (state.doc) fitCameraToBounds(state.doc.bounds);
   });
@@ -2135,6 +2258,15 @@
     state.nextSheetNum = 1;
     state.undoStack = [];
     state.subClusterOverlay = null;
+
+    // Reset CAD editor history & ensure new custom IDs never collide with loaded IDs
+    let maxEntId = 0;
+    for (let i = 0; i < doc.entities.length; i++) {
+      if (doc.entities[i].id > maxEntId) maxEntId = doc.entities[i].id;
+    }
+    nextCustomEntityId = Math.max(1000000, maxEntId + 1000);
+    cadEditor.reset();
+    if (cadEditor.active) setAppTab("frame");
 
     // Auto-calibrate proximity slider to drawing size
     const bw = Math.max(doc.bounds[2] - doc.bounds[0], 10);
@@ -2635,6 +2767,317 @@
       .replace(/>/g, "&gt;")
       .replace(/"/g, "&quot;");
   }
+
+  // =========================================================================
+  // CAD Editor Integration (19 Tools Bridge + Tab Switching + Sync)
+  // =========================================================================
+  let nextCustomEntityId = 1000000;
+  let syncTimer = null;
+
+  function makeNewEntity(raw) {
+    const id = nextCustomEntityId++;
+    const col = raw.color || "#f8fafc";
+    const isColored = col.toLowerCase() !== "#f8fafc" && col.toLowerCase() !== "#ffffff";
+    const e = {
+      id,
+      type: raw.type || "polyline",
+      role: raw.role || "geometry",
+      layer: raw.layer || "EDIT",
+      color: col,
+      customColor: raw.customColor ?? isColored,
+      dashed: !!raw.dashed,
+      closed: !!raw.closed,
+      ...raw,
+      id,
+    };
+    return window.CadEditor.recomputeEntityBbox(e);
+  }
+
+  function syncAfterMutation(added = [], removed = [], modifiedIds = []) {
+    if (!state.doc) return;
+    const touchedSheets = new Set();
+
+    // 1. Ensure any new layer is visible & registered
+    const existingLayers = new Set(state.doc.layers.map((l) => l.name));
+    for (const e of added) {
+      if (!state.visibleLayers.has(e.layer)) state.visibleLayers.add(e.layer);
+      if (!existingLayers.has(e.layer)) {
+        state.doc.layers.push({ name: e.layer, color: e.color, count: 1, visible: true });
+        existingLayers.add(e.layer);
+      }
+      // Register new micro-island for hit-testing & clustering
+      const idx = state.islands.length;
+      state.islands.push({ iid: idx, ids: [e.id], bbox: [...e.bbox], giant: false });
+      state.entityToIsland.set(e.id, idx);
+
+      // Auto-include newly created entity in any enclosing 도곽 sheet so it prints right away!
+      for (const sh of state.sheets) {
+        const fb = sh.frameBbox;
+        if (fb && e.cx >= fb[0] && e.cx <= fb[2] && e.cy >= fb[1] && e.cy <= fb[3]) {
+          if (!sh.entityIds.includes(e.id)) {
+            sh.entityIds.push(e.id);
+            touchedSheets.add(sh);
+          }
+        }
+      }
+    }
+
+    // 2. Remove deleted IDs from islands & sheets
+    if (removed.length) {
+      const remSet = new Set(removed.map((e) => e.id));
+      for (const id of remSet) {
+        const ii = state.entityToIsland.get(id);
+        if (ii !== undefined && state.islands[ii]) {
+          state.islands[ii].ids = state.islands[ii].ids.filter((x) => !remSet.has(x));
+          if (!state.islands[ii].ids.length) {
+            state.islands[ii].bbox = [Infinity, Infinity, -Infinity, -Infinity];
+          }
+        }
+        state.entityToIsland.delete(id);
+      }
+      for (const sh of state.sheets) {
+        const beforeLen = sh.entityIds.length;
+        sh.entityIds = sh.entityIds.filter((id) => !remSet.has(id));
+        if (sh.entityIds.length !== beforeLen && sh.entityIds.length > 0) {
+          touchedSheets.add(sh);
+        }
+      }
+    }
+
+    // 3. Update island bboxes & enclosing sheets for modified entities (handles move/rotate/scale/undo/redo)
+    const modSet = new Set([...modifiedIds, ...cadEditor.selectedIds]);
+    for (const id of modSet) {
+      const e = state.entitiesById.get(id);
+      const ii = state.entityToIsland.get(id);
+      if (e && ii !== undefined && state.islands[ii] && state.islands[ii].ids.length) {
+        state.islands[ii].bbox = computeEntitiesBbox(state.islands[ii].ids);
+      }
+    }
+    if (modifiedIds.length) {
+      const mSet = new Set(modifiedIds);
+      for (const sh of state.sheets) {
+        if (sh.entityIds.some((id) => mSet.has(id))) touchedSheets.add(sh);
+      }
+    }
+    for (const sh of touchedSheets) {
+      if (sh.entityIds.length > 0) recomputeSheetGeometry(sh);
+    }
+
+    state.doc.entityCount = state.doc.entities.length;
+    els.statusEntities.textContent = `객체: ${state.doc.entityCount.toLocaleString()} · 단위형상: ${state.islands.length}개 (${state.doc.units})`;
+    renderLayers();
+    renderSidebar();
+    invalidateBase();
+
+    // Sync edited entities to local Python server if running locally
+    if (state.backendMode === "local") {
+      clearTimeout(syncTimer);
+      syncTimer = setTimeout(() => {
+        fetch("/api/sync-entities", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ entities: state.doc.entities }),
+        }).catch(() => {});
+      }, 400);
+    }
+  }
+
+  const cadEditor = new window.CadEditor.CadEditorController({
+    state,
+    worldToScreen,
+    screenToWorld,
+    hitTestEntity,
+    entitiesInWorldBox,
+    invalidateBase,
+    scheduleDraw,
+    showToast,
+    syncAfterMutation,
+    makeNewEntity,
+  });
+
+  const CAD_TOOL_HINTS = {
+    select: "CAD 선택: 클릭·드래그로 선택, Shift+클릭 다중선택, 텍스트 더블클릭으로 즉시 수정 (Delete: 삭제)",
+    erase: "삭제 모드: 지울 선·원·주석을 클릭하거나 드래그 박스로 지우세요.",
+    move: "이동 모드: 객체 선택 후 기준점 클릭 → 목표점 클릭 (스냅/직교 지원)",
+    copy: "복사 모드: 객체 선택 후 기준점 클릭 → 붙여넣을 위치들을 계속 클릭 (Esc 종료)",
+    mirror: "대칭 축 모드: 선택 객체를 반전시킬 대칭 축의 2점을 클릭하세요 (또는 우측 좌우/상하 반전)",
+    text: "텍스트 추가: 글자를 넣을 위치를 클릭하세요.",
+    leader: "화살표 지시선: 화살표 끝점(구멍/모서리) 클릭 → 주석 위치 클릭",
+    dim: "길이 치수: 시작점 클릭 → 끝점 클릭 → 치수선 위치 클릭 (스냅 자동 적용)",
+    dim_dia: "지름(Ø) 치수: 원(홀) 클릭 → 치수 글자를 놓을 위치 클릭",
+    dim_ang: "각도(°) 치수: 꼭짓점 클릭 → 첫 번째 변 클릭 → 두 번째 변 클릭",
+    revcloud: "수정 구름마크: 강조할 영역을 드래그하거나 두 모서리를 클릭하세요.",
+    line: "선 그리기: 시작점 클릭 → 끝점 클릭 (연속 작도 · Esc 종료 · F8 직교)",
+    rect: "사각형: 대각선 두 모서리를 클릭하거나 드래그하세요.",
+    circle: "원 그리기: 중심 클릭 → 반지름 위치 클릭 (또는 우측 패널에서 지름 Ø 직접 입력)",
+    trim: "자르기(Trim): 교차선 밖으로 삐져나온 부분을 클릭하면 교차점까지 깔끔히 잘립니다.",
+    extend: "연장(Extend): 직선의 연장할 끝쪽을 클릭하면 만나는 경계선까지 연장됩니다.",
+    offset: "오프셋(간격 띄우기): 기준 선·원 클릭 → 띄울 방향(안쪽/바깥쪽) 클릭",
+    measure: "측정 도구: 두 점(거리·각도) 또는 원(지름·둘레)을 클릭하세요. 선택 시 총 절단 길이도 계산됩니다.",
+  };
+
+  cadEditor.onUiChange = (ed) => {
+    document.querySelectorAll("[data-cad-tool]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.cadTool === ed.tool);
+    });
+    if (ed.active) {
+      els.modeBanner.textContent = CAD_TOOL_HINTS[ed.tool] || "";
+      els.modeBanner.className = "mode-banner split";
+    }
+    els.cadSelCount.textContent = `${ed.selectedIds.size}개 선택`;
+
+    // Show total cut length whenever lines/circles are selected! (#18)
+    const { total, count } = ed.computeSelectedTotalLength();
+    if (count > 0) {
+      els.cadCutLenBox.classList.remove("hidden");
+      els.cadCutLenVal.textContent = `${total.toFixed(1)} mm (${(total / 1000).toFixed(3)} M)`;
+    } else {
+      els.cadCutLenBox.classList.add("hidden");
+    }
+
+    // Show inline text editor when a text entity is selected (#7)
+    const selTexts = [...ed.selectedIds].map((id) => state.entitiesById.get(id)).filter((e) => e && e.type === "text");
+    if (selTexts.length >= 1) {
+      els.cadTextEditSection.classList.remove("hidden");
+      els.cadEditTextVal.value = selTexts[0].text || "";
+      els.cadEditTextH.value = selTexts[0].height || 14;
+      els.cadEditTextRot.value = selTexts[0].rotation || 0;
+    } else {
+      els.cadTextEditSection.classList.add("hidden");
+    }
+
+    if (ed.measureResult?.summary) {
+      els.cadMeasureBox.textContent = `📏 ${ed.measureResult.summary}`;
+    }
+  };
+
+  function setAppTab(tab) {
+    const isEdit = tab === "edit";
+    els.tabFrame.classList.toggle("active", !isEdit);
+    els.tabEdit.classList.toggle("active", isEdit);
+    els.cadRibbon.classList.toggle("hidden", !isEdit);
+    els.cadInspector.classList.toggle("hidden", !isEdit);
+    els.frameModeGroup.classList.toggle("hidden", isEdit);
+    els.frameToolsDivider.classList.toggle("hidden", isEdit);
+    if (els.btnRedo) els.btnRedo.classList.toggle("hidden", !isEdit);
+
+    if (isEdit) {
+      els.noSheetSelected.classList.add("hidden");
+      els.sheetInspector.classList.add("hidden");
+      if (state.backendMode === "local") els.btnExportFullDwg.classList.remove("hidden");
+    } else {
+      renderInspector();
+    }
+
+    cadEditor.setActive(isEdit);
+    if (!isEdit) setMode(state.mode);
+    resizeCanvas();
+  }
+
+  els.tabFrame.addEventListener("click", () => setAppTab("frame"));
+  els.tabEdit.addEventListener("click", () => {
+    if (!state.doc) return showToast("먼저 도면 파일을 불러오거나 샘플 도면을 열어주세요.");
+    setAppTab("edit");
+  });
+
+  // Wire CAD Ribbon buttons
+  document.querySelectorAll("[data-cad-tool]").forEach((btn) => {
+    btn.addEventListener("click", () => cadEditor.setTool(btn.dataset.cadTool));
+  });
+  els.btnCadOsnap.addEventListener("click", () => {
+    cadEditor.osnap = !cadEditor.osnap;
+    els.btnCadOsnap.classList.toggle("active", cadEditor.osnap);
+  });
+  els.btnCadOrtho.addEventListener("click", () => {
+    cadEditor.ortho = !cadEditor.ortho;
+    els.btnCadOrtho.classList.toggle("active", cadEditor.ortho);
+  });
+
+  // Wire CAD Inspector Transform & Style controls
+  document.querySelectorAll("[data-cad-rot]").forEach((btn) => {
+    btn.addEventListener("click", () => cadEditor.rotateSelectedBy(Number(btn.dataset.cadRot)));
+  });
+  els.btnCadRotCustom.addEventListener("click", () => cadEditor.rotateSelectedBy(Number(els.cadRotInput.value) || 0));
+  els.btnCadMirrorH.addEventListener("click", () => cadEditor.mirrorSelected("h", els.chkMirrorKeep.checked));
+  els.btnCadMirrorV.addEventListener("click", () => cadEditor.mirrorSelected("v", els.chkMirrorKeep.checked));
+  els.btnCadScaleApply.addEventListener("click", () => cadEditor.scaleSelected(Number(els.cadScaleInput.value) || 1));
+  els.btnCadDeleteSel.addEventListener("click", () => cadEditor.deleteSelected());
+  els.btnCadApplyText.addEventListener("click", () => {
+    cadEditor.updateSelectedText(els.cadEditTextVal.value, Number(els.cadEditTextH.value), Number(els.cadEditTextRot.value));
+  });
+
+  let pickedCadColor = "#f8fafc";
+  els.cadColorSwatches.addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-col]");
+    if (!btn) return;
+    pickedCadColor = btn.dataset.col;
+    cadEditor.defaultColor = pickedCadColor;
+    els.cadColorSwatches.querySelectorAll("button").forEach((b) => b.classList.toggle("active", b === btn));
+  });
+  els.cadStyleRole.addEventListener("change", () => { cadEditor.defaultRole = els.cadStyleRole.value; });
+  els.cadStyleLine.addEventListener("change", () => { cadEditor.defaultDashed = els.cadStyleLine.value === "dashed"; });
+  els.btnCadApplyStyle.addEventListener("click", () => {
+    cadEditor.applyStyleToSelected({
+      color: pickedCadColor,
+      dashed: els.cadStyleLine.value === "dashed",
+      role: els.cadStyleRole.value,
+    });
+  });
+
+  els.cadDefaultTextH.addEventListener("change", () => { cadEditor.defaultTextHeight = Math.max(1, Number(els.cadDefaultTextH.value) || 14); });
+  els.cadOffsetDist.addEventListener("change", () => { cadEditor.defaultOffsetDist = Math.max(0.1, Number(els.cadOffsetDist.value) || 10); });
+
+  els.btnCadAddExactCircle.addEventListener("click", () => {
+    const dia = Number(els.cadQuickDia.value);
+    if (!(dia > 0)) return;
+    const center = cadEditor.stepPoints[0] || [state.cam.cx, state.cam.cy];
+    const circ = makeNewEntity({
+      type: "circle", role: cadEditor.defaultRole, layer: "EDIT", color: cadEditor.defaultColor,
+      dashed: cadEditor.defaultDashed, x: +center[0].toFixed(3), y: +center[1].toFixed(3), r: +(dia * 0.5).toFixed(3),
+    });
+    cadEditor.addEntities([circ]);
+    cadEditor.stepPoints = [];
+    showToast(`지름 Ø${dia}mm 원 생성 완료!`);
+  });
+
+  // Full Edited Drawing DXF & DWG Export (#19)
+  els.btnExportFullDxf.addEventListener("click", () => {
+    if (!state.doc) return;
+    const fname = `${state.doc.stem || "drawing"}_편집본.dxf`;
+    const blob = window.CadEditor.exportAllEntitiesToDxfBlob(state.doc.entities, fname);
+    const url = URL.createObjectURL(blob);
+    triggerBlobDownload(url, fname);
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    showToast(`편집본 전체 DXF 저장 완료: ${fname}`);
+  });
+
+  els.btnExportFullDwg.addEventListener("click", async () => {
+    if (!state.doc || state.backendMode !== "local") return;
+    setLoading(true, "ODA 변환기로 편집본을 DWG 파일로 저장하는 중...");
+    try {
+      const fname = `${state.doc.stem || "drawing"}_편집본.dwg`;
+      const dxfBlob = window.CadEditor.exportAllEntitiesToDxfBlob(state.doc.entities, "edited.dxf");
+      const dxfText = await dxfBlob.text();
+      const res = await fetch("/api/export/edited-dwg", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dxfText, filename: fname }),
+      });
+      if (!res.ok) {
+        const j = await res.json().catch(() => ({}));
+        throw new Error(j.error || "DWG 저장 실패");
+      }
+      const dwgBlob = await res.blob();
+      const url = URL.createObjectURL(dwgBlob);
+      triggerBlobDownload(url, fname);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      showToast(`편집본 DWG 저장 완료: ${fname}`);
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setLoading(false);
+    }
+  });
 
   // =========================================================================
   // Init

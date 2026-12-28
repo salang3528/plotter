@@ -328,6 +328,109 @@ class NativePngPrintHandler(BaseApiHandler):
             self.write_json({"error": f"Windows 직접 인쇄 오류: {exc}"}, status=500)
 
 
+class SyncEntitiesHandler(BaseApiHandler):
+    """Sync edited entities from the browser CAD Editor back to local backend state."""
+
+    def post(self) -> None:
+        body = self.read_json()
+        entities = body.get("entities")
+        if not isinstance(entities, list):
+            self.write_json({"error": "잘못된 객체 목록입니다."}, status=400)
+            return
+        if STATE.current_doc is None:
+            STATE.current_doc = {"filename": "edited.dxf", "stem": "edited", "entities": entities, "layers": [], "bounds": [0, 0, 100, 100]}
+        else:
+            STATE.current_doc["entities"] = entities
+            STATE.current_doc["entityCount"] = len(entities)
+        STATE.entities_by_id = {e["id"]: e for e in entities}
+        self.write_json({"ok": True, "count": len(entities)})
+
+
+class ExportEditedDwgHandler(BaseApiHandler):
+    """Convert edited DXF text to binary DWG via local ODAFileConverter."""
+
+    def post(self) -> None:
+        exe = find_oda_converter(STATE.oda_path)
+        if not exe:
+            self.write_json({"error": "ODAFileConverter.exe를 찾을 수 없어 DWG 변환을 할 수 없습니다. DXF 저장을 이용해 주세요."}, status=400)
+            return
+        body = self.read_json()
+        dxf_text = str(body.get("dxfText") or "")
+        filename = str(body.get("filename") or "edited_drawing.dwg")
+        if not dxf_text:
+            self.write_json({"error": "DXF 데이터가 비어 있습니다."}, status=400)
+            return
+
+        in_dir = tempfile.mkdtemp(prefix="oda_dxf2dwg_in_")
+        out_dir = tempfile.mkdtemp(prefix="oda_dxf2dwg_out_")
+        try:
+            # Normalize DXF via ezdxf into full R2018 DXF so ODAFileConverter converts cleanly with UTF-8 Korean support
+            import io
+            import ezdxf
+            in_dxf = Path(in_dir) / "edited.dxf"
+            try:
+                src_doc = ezdxf.read(io.StringIO(dxf_text))
+                dst_doc = ezdxf.new("R2018", setup=True)
+                dst_msp = dst_doc.modelspace()
+                for ent in src_doc.modelspace():
+                    t = ent.dxftype()
+                    dxf_attribs = {"layer": ent.dxf.layer, "color": getattr(ent.dxf, "color", 7)}
+                    lt = getattr(ent.dxf, "linetype", None)
+                    if lt and lt in dst_doc.linetypes:
+                        dxf_attribs["linetype"] = lt
+                    if t == "LINE":
+                        dst_msp.add_line(ent.dxf.start, ent.dxf.end, dxfattribs=dxf_attribs)
+                    elif t == "CIRCLE":
+                        dst_msp.add_circle(ent.dxf.center, ent.dxf.radius, dxfattribs=dxf_attribs)
+                    elif t == "LWPOLYLINE":
+                        pts = [(p[0], p[1]) for p in ent.get_points("xy")]
+                        if len(pts) >= 2:
+                            dst_msp.add_lwpolyline(pts, close=bool(ent.closed), dxfattribs=dxf_attribs)
+                    elif t == "POLYLINE":
+                        pts = [(v.dxf.location.x, v.dxf.location.y) for v in ent.vertices]
+                        if len(pts) >= 2:
+                            dst_msp.add_lwpolyline(pts, close=bool(ent.is_closed), dxfattribs=dxf_attribs)
+                    elif t == "TEXT":
+                        dst_msp.add_text(
+                            ent.dxf.text,
+                            height=getattr(ent.dxf, "height", 5.0),
+                            rotation=getattr(ent.dxf, "rotation", 0.0),
+                            dxfattribs={**dxf_attribs, "insert": ent.dxf.insert},
+                        )
+                dst_doc.saveas(str(in_dxf))
+            except Exception:
+                in_dxf.write_text(dxf_text, encoding="utf-8")
+
+            cmd = [exe, in_dir, out_dir, "ACAD2018", "DWG", "0", "1", "*.dxf"]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            out_dwg = Path(out_dir) / "edited.dwg"
+            if not out_dwg.is_file():
+                dwgs = list(Path(out_dir).glob("*.dwg"))
+                if dwgs:
+                    out_dwg = dwgs[0]
+                else:
+                    raise RuntimeError(f"DWG 변환 실패 (exit={proc.returncode})")
+            data = out_dwg.read_bytes()
+            if not filename.lower().endswith(".dwg"):
+                filename += ".dwg"
+            encoded = urllib.parse.quote(filename)
+            self.set_header("Content-Type", "application/octet-stream")
+            self.set_header("Content-Disposition", f"attachment; filename=\"edited.dwg\"; filename*=UTF-8''{encoded}")
+            self.write(data)
+        except Exception as exc:
+            self.write_json({"error": str(exc)}, status=500)
+        finally:
+            import shutil
+            shutil.rmtree(in_dir, ignore_errors=True)
+            shutil.rmtree(out_dir, ignore_errors=True)
+
+
 def make_app() -> tornado.web.Application:
     return tornado.web.Application(
         [
@@ -341,6 +444,8 @@ def make_app() -> tornado.web.Application:
             (r"/api/export/dxf", ExportDxfHandler),
             (r"/api/print/windows", DirectPrintHandler),
             (r"/api/print/native-png", NativePngPrintHandler),
+            (r"/api/sync-entities", SyncEntitiesHandler),
+            (r"/api/export/edited-dwg", ExportEditedDwgHandler),
             (r"/static/(.*)", tornado.web.StaticFileHandler, {"path": str(STATIC_DIR)}),
             (r"/(.*\.(?:css|js|wasm|png|svg|ico))", tornado.web.StaticFileHandler, {"path": str(STATIC_DIR)}),
         ],

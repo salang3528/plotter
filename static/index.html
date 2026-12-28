@@ -18,6 +18,14 @@
         </div>
       </div>
 
+      <!-- Workspace Tab Switch: Frame/Plot vs CAD Edit -->
+      <div class="app-tabs" role="tablist">
+        <button id="tabFrame" class="app-tab active" data-tab="frame">📐 도곽 · 출력</button>
+        <button id="tabEdit" class="app-tab" data-tab="edit">✏️ CAD 편집</button>
+      </div>
+
+      <div class="toolbar-divider"></div>
+
       <div class="toolbar-group">
         <label class="btn btn-primary" for="fileInput" title="DWG 또는 DXF 도면 불러오기">
           📂 도면 열기
@@ -28,10 +36,10 @@
         </button>
       </div>
 
-      <div class="toolbar-divider"></div>
+      <div class="toolbar-divider" id="frameToolsDivider"></div>
 
-      <!-- Core 4 Editing Tools (Pan is always available via Right-drag / Middle-drag) -->
-      <div class="toolbar-group mode-group" role="group" aria-label="편집 도구">
+      <!-- Core 4 Frame Editing Tools (Shown in Frame Tab) -->
+      <div class="toolbar-group mode-group" id="frameModeGroup" role="group" aria-label="도곽 도구">
         <button class="btn btn-mode active" data-mode="select" title="도형을 클릭해 A4/A3 도곽 생성 (단축키 1)">
           <span class="key">1</span> 도형 클릭
         </button>
@@ -53,6 +61,7 @@
           ✨ 전체 자동 도곽
         </button>
         <button id="btnUndo" class="btn btn-icon" title="실행 취소 (Ctrl+Z)">↩</button>
+        <button id="btnRedo" class="btn btn-icon hidden" title="다시 실행 (Ctrl+Y)">↪</button>
         <button id="btnFit" class="btn btn-icon" title="전체 화면 맞춤 (F)">⛶</button>
         <button id="btnTheme" class="btn btn-icon" title="배경색 전환 (다크/화이트)">◐</button>
         <button id="btnHideExcluded" class="btn btn-icon" title="현재 도곽에 포함된 도형만 보기">👁</button>
@@ -70,6 +79,53 @@
         </button>
       </div>
     </header>
+
+    <!-- CAD Editing Ribbon (Visible ONLY in CAD Edit Tab) -->
+    <div id="cadRibbon" class="cad-ribbon hidden">
+      <div class="ribbon-group">
+        <span class="ribbon-label">수정</span>
+        <button class="btn btn-cad active" data-cad-tool="select" title="객체 선택 · 텍스트 더블클릭 수정 (V)">🖱 선택</button>
+        <button class="btn btn-cad" data-cad-tool="erase" title="클릭/드래그로 객체 삭제 (Del)">🗑 삭제</button>
+        <button class="btn btn-cad" data-cad-tool="move" title="기준점 → 목표점 이동 (M)">✥ 이동</button>
+        <button class="btn btn-cad" data-cad-tool="copy" title="기준점 → 목표점 복사 (C)">⧉ 복사</button>
+        <button class="btn btn-cad" data-cad-tool="mirror" title="2점 대칭 축 지정 반전">⇄ 대칭축</button>
+      </div>
+
+      <div class="ribbon-divider"></div>
+
+      <div class="ribbon-group">
+        <span class="ribbon-label">주석·치수</span>
+        <button class="btn btn-cad" data-cad-tool="text" title="클릭 위치에 새 텍스트 추가 (T)">T 텍스트</button>
+        <button class="btn btn-cad" data-cad-tool="leader" title="화살표 지시선 + 가공 주석 추가">↗ 지시선</button>
+        <button class="btn btn-cad" data-cad-tool="dim" title="2점 길이 치수선 추가 (D)">↔ 길이치수</button>
+        <button class="btn btn-cad" data-cad-tool="dim_dia" title="원 클릭 → 지름(Ø) 치수 추가">Ø 지름</button>
+        <button class="btn btn-cad" data-cad-tool="dim_ang" title="꼭짓점 + 두 변 → 각도(°) 치수 추가">∠ 각도</button>
+        <button class="btn btn-cad" data-cad-tool="revcloud" title="수정 부위 빨간 구름마크 강조">☁ 구름마크</button>
+      </div>
+
+      <div class="ribbon-divider"></div>
+
+      <div class="ribbon-group">
+        <span class="ribbon-label">작도</span>
+        <button class="btn btn-cad" data-cad-tool="line" title="선 그리기 (L)">╱ 선</button>
+        <button class="btn btn-cad" data-cad-tool="rect" title="사각형 그리기">▭ 사각형</button>
+        <button class="btn btn-cad" data-cad-tool="circle" title="원 그리기">○ 원</button>
+        <button class="btn btn-cad" data-cad-tool="trim" title="교차점 기준 선 자르기">✂ 자르기</button>
+        <button class="btn btn-cad" data-cad-tool="extend" title="경계선까지 직선 연장">⤞ 연장</button>
+        <button class="btn btn-cad" data-cad-tool="offset" title="일정 간격 평행 띄우기 (O)">⫴ 오프셋</button>
+      </div>
+
+      <div class="ribbon-divider"></div>
+
+      <div class="ribbon-group">
+        <span class="ribbon-label">보조·저장</span>
+        <button id="btnCadOsnap" class="btn btn-cad-toggle active" title="끝점/중간점/원중심/교차점 자동 스냅 (F3)">🧲 스냅</button>
+        <button id="btnCadOrtho" class="btn btn-cad-toggle" title="수평/수직 직교 모드 (F8)">⊥ 직교</button>
+        <button class="btn btn-cad" data-cad-tool="measure" title="2점 거리 / 원 지름 측정">📏 측정</button>
+        <button id="btnExportFullDxf" class="btn btn-sm btn-primary" title="편집된 전체 도면을 DXF 파일로 저장">💾 DXF 저장</button>
+        <button id="btnExportFullDwg" class="btn btn-sm btn-success hidden" title="로컬 ODA를 이용해 편집본을 DWG 파일로 저장">💾 DWG 저장</button>
+      </div>
+    </div>
 
     <!-- Main Workspace -->
     <main class="workspace">
@@ -162,8 +218,140 @@
         </div>
       </section>
 
-      <!-- Right Panel: Frame Settings, Title Block & Notes, Clean Output -->
+      <!-- Right Panel: Frame Inspector OR CAD Edit Inspector -->
       <aside class="sidebar sidebar-right">
+        <!-- CAD Edit Mode Inspector (Shown ONLY when CAD Edit Tab is active) -->
+        <div id="cadInspector" class="hidden">
+          <section class="panel-section">
+            <div class="section-header">
+              <h3>선택 객체 &amp; 변형</h3>
+              <span class="badge badge-info" id="cadSelCount">0개 선택</span>
+            </div>
+            <div id="cadCutLenBox" class="measure-box hidden">
+              선택 외곽선 총 길이: <strong id="cadCutLenVal">0 mm</strong>
+            </div>
+
+            <div class="cad-action-block">
+              <div class="sub-label">회전 (Rotate)</div>
+              <div class="btn-grid-3">
+                <button type="button" class="btn btn-sm btn-secondary" data-cad-rot="-90">↺ -90°</button>
+                <button type="button" class="btn btn-sm btn-secondary" data-cad-rot="90">↻ +90°</button>
+                <button type="button" class="btn btn-sm btn-secondary" data-cad-rot="180">⟳ 180°</button>
+              </div>
+              <div class="inline-action-row">
+                <input type="number" id="cadRotInput" value="45" step="5" class="num-input" style="flex:1;text-align:left;" placeholder="각도(°)" />
+                <button id="btnCadRotCustom" type="button" class="btn btn-sm btn-secondary">각도 회전</button>
+              </div>
+            </div>
+
+            <div class="cad-action-block">
+              <div class="sub-label">대칭 반전 (Mirror)</div>
+              <div class="btn-grid-2">
+                <button id="btnCadMirrorH" type="button" class="btn btn-sm btn-secondary">⇄ 좌우 반전</button>
+                <button id="btnCadMirrorV" type="button" class="btn btn-sm btn-secondary">⇅ 상하 반전</button>
+              </div>
+              <label class="checkbox-row" style="margin-top:4px;">
+                <input type="checkbox" id="chkMirrorKeep" />
+                <span>원본 유지 (대칭 복사)</span>
+              </label>
+            </div>
+
+            <div class="cad-action-block">
+              <div class="sub-label">크기 조절 (Scale)</div>
+              <div class="inline-action-row">
+                <input type="number" id="cadScaleInput" value="1.5" step="0.1" min="0.05" class="num-input" style="flex:1;text-align:left;" />
+                <button id="btnCadScaleApply" type="button" class="btn btn-sm btn-secondary">배율 적용</button>
+              </div>
+            </div>
+
+            <button id="btnCadDeleteSel" type="button" class="btn btn-sm btn-danger-outline full-width" style="margin-top:6px;">
+              🗑 선택 객체 삭제 (Delete)
+            </button>
+          </section>
+
+          <!-- Text Inline Editor (Visible when Text entity selected) -->
+          <section class="panel-section hidden" id="cadTextEditSection">
+            <div class="section-header">
+              <h3>텍스트 직접 수정</h3>
+            </div>
+            <div class="field">
+              <label for="cadEditTextVal">내용 (더블클릭으로도 수정 가능)</label>
+              <textarea id="cadEditTextVal" rows="3"></textarea>
+            </div>
+            <div class="field-grid-2">
+              <div class="field">
+                <label for="cadEditTextH">글자 크기 (mm)</label>
+                <input type="number" id="cadEditTextH" step="1" min="1" value="14" />
+              </div>
+              <div class="field">
+                <label for="cadEditTextRot">회전각 (°)</label>
+                <input type="number" id="cadEditTextRot" step="15" value="0" />
+              </div>
+            </div>
+            <button id="btnCadApplyText" type="button" class="btn btn-sm btn-primary full-width">✓ 텍스트 변경 적용</button>
+          </section>
+
+          <!-- Line / Object Style -->
+          <section class="panel-section">
+            <div class="section-header">
+              <h3>선 · 객체 속성 변경</h3>
+            </div>
+            <div class="field-grid-2">
+              <div class="field">
+                <label for="cadStyleRole">역할 (출력 굵기/색)</label>
+                <select id="cadStyleRole">
+                  <option value="geometry">형상선 (굵은 검정)</option>
+                  <option value="dim">치수/지시선 (가는 파랑)</option>
+                  <option value="note">강조/주석 (빨강)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="cadStyleLine">선 종류</label>
+                <select id="cadStyleLine">
+                  <option value="solid">실선 (외곽선)</option>
+                  <option value="dashed">점선 (절곡/숨은선)</option>
+                </select>
+              </div>
+            </div>
+            <div class="color-swatches" id="cadColorSwatches">
+              <button type="button" data-col="#f8fafc" style="background:#f8fafc" title="흰색/검정"></button>
+              <button type="button" data-col="#ef4444" style="background:#ef4444" title="빨강 (강조)"></button>
+              <button type="button" data-col="#38bdf8" style="background:#38bdf8" title="파랑 (치수)"></button>
+              <button type="button" data-col="#fde047" style="background:#fde047" title="노랑 (주석)"></button>
+              <button type="button" data-col="#10b981" style="background:#10b981" title="초록"></button>
+              <button type="button" data-col="#f97316" style="background:#f97316" title="주황"></button>
+            </div>
+            <button id="btnCadApplyStyle" type="button" class="btn btn-sm btn-secondary full-width">🎨 선택 객체에 속성 적용</button>
+          </section>
+
+          <!-- Draw & Measure Settings -->
+          <section class="panel-section">
+            <div class="section-header">
+              <h3>작도 · 오프셋 · 측정 설정</h3>
+            </div>
+            <div class="field-grid-2">
+              <div class="field">
+                <label for="cadDefaultTextH">새 글자 크기(mm)</label>
+                <input type="number" id="cadDefaultTextH" value="14" step="1" min="1" />
+              </div>
+              <div class="field">
+                <label for="cadOffsetDist">오프셋 간격(mm)</label>
+                <input type="number" id="cadOffsetDist" value="10" step="0.5" min="0.1" />
+              </div>
+            </div>
+            <div class="cad-action-block">
+              <div class="sub-label">정확한 치수로 원/사각형 추가 (클릭한 중심 기준)</div>
+              <div class="inline-action-row">
+                <input type="number" id="cadQuickDia" value="10" step="0.5" min="0.5" class="num-input" style="flex:1;text-align:left;" placeholder="지름 Ø" />
+                <button id="btnCadAddExactCircle" type="button" class="btn btn-sm btn-secondary">○ Ø원 추가</button>
+              </div>
+            </div>
+            <div id="cadMeasureBox" class="measure-box">
+              📏 측정 도구로 두 점이나 원을 클릭하면 거리·지름이 여기에 표시됩니다.
+            </div>
+          </section>
+        </div>
+
         <div id="noSheetSelected" class="empty-panel">
           <div class="empty-icon">📐</div>
           <h4>선택된 도곽이 없습니다</h4>
@@ -440,6 +628,7 @@
 
   <script src="./vendor/jspdf/jspdf.umd.min.js"></script>
   <script src="./cad-client.js"></script>
+  <script src="./cad-editor.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>
