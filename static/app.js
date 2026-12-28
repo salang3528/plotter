@@ -2420,11 +2420,45 @@
   }
 
   if (els.btnModalDownloadPng) {
-    els.btnModalDownloadPng.addEventListener("click", () => {
-      const s = state.previewSheets?.[0] || getActiveSheet();
-      if (!s) return;
-      const idx = state.sheets.findIndex((x) => x.id === s.id) + 1;
-      downloadPngForSheet(s, idx || 1, state.sheets.length || 1);
+    els.btnModalDownloadPng.addEventListener("click", async () => {
+      const list = state.previewSheets?.length ? state.previewSheets : (getActiveSheet() ? [getActiveSheet()] : []);
+      if (!list.length) return;
+      if (list.length === 1) {
+        const idx = state.sheets.findIndex((x) => x.id === list[0].id) + 1;
+        await downloadPngForSheet(list[0], idx || 1, state.sheets.length || 1);
+        return;
+      }
+      setLoading(true, `전체 ${list.length}장 300 DPI PNG 일괄 생성 중...`);
+      try {
+        for (let i = 0; i < list.length; i++) {
+          const s = list[i];
+          setLoading(true, `300 DPI PNG 생성 중 (${i + 1} / ${list.length}): ${s.title}`);
+          await new Promise((r) => setTimeout(r, 40));
+          const blob = await window.CadClientEngine.renderSheetToPngBlob(
+            state.entitiesById,
+            s,
+            i + 1,
+            list.length,
+            {
+              colorMode: els.selectColorMode.value,
+              textScale: Number(els.selectTextScale.value) || 1.25,
+              lineBoost: Number(els.selectLineBoost.value) || 1.05,
+              showZones: els.chkZones.checked,
+              dpi: 300,
+            }
+          );
+          const fname = `${String(i + 1).padStart(2, "0")}_${s.drawingNo}_${s.title}_${s.paper}_300DPI.png`;
+          const url = URL.createObjectURL(blob);
+          triggerBlobDownload(url, fname);
+          setTimeout(() => URL.revokeObjectURL(url), 8000);
+          await new Promise((r) => setTimeout(r, 180));
+        }
+        showToast(`총 ${list.length}장 300 DPI PNG 저장 완료! (Windows 사진 뷰어에서 모두 선택 후 일괄 인쇄 가능)`, 4500);
+      } catch (err) {
+        alert(err.message);
+      } finally {
+        setLoading(false);
+      }
     });
   }
 
@@ -2631,8 +2665,8 @@
     els.statusOda.className = "oda-badge ok";
     els.btnSettings.classList.add("hidden");
     els.btnWindowsDirectPrint.classList.add("hidden");
-    els.btnBrowserPrint.textContent = "🖨 프린터 인쇄";
-    els.btnModalDownloadPdf.textContent = "⬇ PDF 다운로드";
+    els.btnBrowserPrint.textContent = "🖨 바로 인쇄 (300DPI)";
+    els.btnModalDownloadPdf.textContent = "⬇ PDF 저장";
   }
 
   init();
