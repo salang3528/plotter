@@ -1925,6 +1925,347 @@
   }
 
   // =========================================================================
+  // 5C. Native 300-DPI Full-Sheet Canvas Renderer (A4: 3508x2480, A3: 4961x3508)
+  //     - True native 300 DPI on BOTH A4 and A3 (NEVER A4 enlarged 140%!)
+  //     - Exports lossless 300-DPI PNG (for Windows Photo Viewer / Hangul / Excel)
+  //     - Exports single-image A3-compatible Portrait-normalized PDF (bypasses all GDI vector/A3 bugs!)
+  // =========================================================================
+  function renderSheetToHighResCanvas(entitiesById, sheet, sheetIndex, totalSheets, opts = {}) {
+    const colorMode = opts.colorMode || "clarity";
+    const showZones = opts.showZones !== false;
+    const textScale = Math.max(0.7, Math.min(Number(opts.textScale) || 1.25, 2.2));
+    const lineBoost = Math.max(0.7, Math.min(Number(opts.lineBoost) || 1.05, 1.8));
+    const dpi = Number(opts.dpi) || 300;
+    const pxPerMm = dpi / 25.4; // 300 DPI = 11.811 px/mm
+
+    const paper = (sheet.paper || "A4").toUpperCase();
+    const orientation = sheet.orientation || "landscape";
+    const m = getLayoutMetrics(paper, orientation);
+    const isA3 = paper === "A3";
+    const pw = m.paperW, ph = m.paperH;
+
+    const c = document.createElement("canvas");
+    c.width = Math.round(pw * pxPerMm);
+    c.height = Math.round(ph * pxPerMm);
+    const g = c.getContext("2d");
+
+    // Solid white background
+    g.fillStyle = "#ffffff";
+    g.fillRect(0, 0, c.width, c.height);
+
+    const mmX = (x) => x * pxPerMm;
+    const mmY = (cadMmY) => (ph - cadMmY) * pxPerMm;
+    const mmS = (v) => v * pxPerMm;
+
+    const ents = (sheet.entityIds || []).map((id) => entitiesById.get(id)).filter(Boolean);
+    const scale = Math.max(Number(sheet.scale) || 1, 1e-6);
+    let cx = 0, cy = 0;
+    if (ents.length) {
+      let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+      for (const e of ents) {
+        if (e.bbox[0] < minx) minx = e.bbox[0];
+        if (e.bbox[1] < miny) miny = e.bbox[1];
+        if (e.bbox[2] > maxx) maxx = e.bbox[2];
+        if (e.bbox[3] > maxy) maxy = e.bbox[3];
+      }
+      cx = (minx + maxx) * 0.5;
+      cy = (miny + maxy) * 0.5;
+    }
+
+    const targetCx = m.drawX + m.drawW * 0.5 + (Number(sheet.offsetX) || 0);
+    const targetCy = m.drawY + m.drawH * 0.5 + (Number(sheet.offsetY) || 0);
+    const toPx = (wx, wy) => [
+      (targetCx + (wx - cx) / scale) * pxPerMm,
+      (ph - (targetCy + (wy - cy) / scale)) * pxPerMm,
+    ];
+
+    const fontStack = '"Malgun Gothic", "맑은 고딕", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif';
+    const ix = m.innerX, iyTop = ph - (m.innerY + m.innerH), iw = m.innerW, ih = m.innerH;
+
+    // Clip drawing inside inner border
+    g.save();
+    g.beginPath();
+    g.rect(mmX(ix + 0.8), mmS(iyTop + 0.8), mmS(iw - 1.6), mmS(ih - 1.6));
+    g.clip();
+
+    const dimItems = [], dashItems = [], geomItems = [], textItems = [];
+    for (const e of ents) {
+      if (e.type === "text") textItems.push(e);
+      else if (e.dashed) dashItems.push(e);
+      else if ((e.role || "geometry") === "dim") dimItems.push(e);
+      else geomItems.push(e);
+    }
+
+    const strokeGroup = (items, lwMm, dashed) => {
+      if (!items.length) return;
+      g.save();
+      g.lineWidth = mmS(lwMm);
+      g.lineCap = "round";
+      g.lineJoin = "round";
+      if (dashed) g.setLineDash([mmS(1.8), mmS(0.9)]);
+
+      // Batch by color
+      const byCol = new Map();
+      for (const e of items) {
+        const col = mapPrintColor(e.color || "#000000", colorMode, e.role || "geometry");
+        let arr = byCol.get(col);
+        if (!arr) { arr = []; byCol.set(col, arr); }
+        arr.push(e);
+      }
+      for (const [col, list] of byCol) {
+        g.strokeStyle = col;
+        g.beginPath();
+        for (const e of list) {
+          if (e.type === "polyline" && e.pts && e.pts.length >= 2) {
+            const [x0, y0] = toPx(e.pts[0][0], e.pts[0][1]);
+            g.moveTo(x0, y0);
+            for (let k = 1; k < e.pts.length; k++) {
+              const [xk, yk] = toPx(e.pts[k][0], e.pts[k][1]);
+              g.lineTo(xk, yk);
+            }
+            if (e.closed) g.closePath();
+          } else if (e.type === "circle") {
+            const mrPx = (e.r / scale) * pxPerMm;
+            if (mrPx > 0.4) {
+              const [xc, yc] = toPx(e.x, e.y);
+              g.moveTo(xc + mrPx, yc);
+              g.arc(xc, yc, mrPx, 0, Math.PI * 2);
+            }
+          }
+        }
+        g.stroke();
+      }
+      g.restore();
+    };
+
+    // Exact same physical mm line widths on BOTH A4 and A3!
+    strokeGroup(dimItems, 0.22 * lineBoost, false);
+    strokeGroup(dashItems, 0.24 * lineBoost, true);
+    strokeGroup(geomItems, 0.44 * lineBoost, false);
+
+    // Draw all CAD texts with crisp white knockout halo
+    for (const e of textItems) {
+      const rawT = normalizeCadText(e.text || "");
+      if (!rawT) continue;
+      const role = e.role || "note";
+      const col = mapPrintColor(e.color || "#000000", colorMode, role);
+      const [xt, yt] = toPx(e.x, e.y);
+      const hMm = (e.height / scale) * textScale;
+      const minMm = role === "note"
+        ? (isA3 ? 2.5 : 2.15) * Math.min(textScale, 1.35)
+        : (isA3 ? 2.05 : 1.8) * Math.min(textScale, 1.3);
+      const fontMm = Math.min(Math.max(hMm * 0.95, minMm), 8.5);
+      const fsPx = fontMm * pxPerMm;
+      const fw = (role === "note" || colorMode === "clarity") ? "700" : "500";
+
+      g.save();
+      g.translate(xt, yt);
+      if (e.rotation) g.rotate((-e.rotation * Math.PI) / 180);
+      g.font = `${fw} ${fsPx}px ${fontStack}`;
+      g.textAlign = "left";
+      g.textBaseline = "bottom";
+      const lns = rawT.split("\n");
+      lns.forEach((ln, li) => {
+        const ly = li * fsPx * 1.24;
+        const tw = g.measureText(ln).width;
+        const pad = fsPx * 0.14;
+        g.fillStyle = "#ffffff";
+        g.fillRect(-pad, ly - fsPx * 0.96, tw + pad * 2, fsPx * 1.12);
+        g.fillStyle = col;
+        g.fillText(ln, 0, ly);
+      });
+      g.restore();
+    }
+
+    g.restore(); // end clip
+
+    // Borders & Zones
+    const isMono = colorMode === "mono";
+    const subCol = isMono ? "#000000" : "#475569";
+    g.strokeStyle = "#000000";
+    g.lineWidth = mmS(0.55);
+    g.strokeRect(mmX(ix), mmS(iyTop), mmS(iw), mmS(ih));
+
+    g.strokeStyle = subCol;
+    g.lineWidth = mmS(0.22);
+    g.strokeRect(mmX(ix - 2.2), mmS(iyTop - 2.2), mmS(iw + 4.4), mmS(ih + 4.4));
+
+    if (showZones) {
+      const cols = iw > 320 ? 6 : 4;
+      const rows = ih > 250 ? 4 : 3;
+      g.font = `500 ${mmS(1.75)}px ${fontStack}`;
+      g.fillStyle = subCol;
+      g.textAlign = "center";
+      g.textBaseline = "middle";
+      g.beginPath();
+      for (let c1 = 1; c1 < cols; c1++) {
+        const x = mmX(ix + (iw * c1) / cols);
+        g.moveTo(x, mmS(iyTop - 2.2)); g.lineTo(x, mmS(iyTop));
+        g.moveTo(x, mmS(iyTop + ih)); g.lineTo(x, mmS(iyTop + ih + 2.2));
+      }
+      for (let r1 = 1; r1 < rows; r1++) {
+        const y = mmS(iyTop + (ih * r1) / rows);
+        g.moveTo(mmX(ix - 2.2), y); g.lineTo(mmX(ix), y);
+        g.moveTo(mmX(ix + iw), y); g.lineTo(mmX(ix + iw + 2.2), y);
+      }
+      g.stroke();
+      for (let c1 = 0; c1 < cols; c1++) {
+        g.fillText(String(c1 + 1), mmX(ix + (iw * (c1 + 0.5)) / cols), mmS(iyTop - 1.1));
+      }
+      for (let r1 = 0; r1 < rows; r1++) {
+        g.fillText(String.fromCharCode(65 + r1), mmX(ix - 1.1), mmS(iyTop + (ih * (r1 + 0.5)) / rows));
+      }
+    }
+
+    // Bottom-Left Notes Box + Bottom-Right 3-Row Sheet-Metal Title Block
+    const tbYTop = ph - (m.innerY + m.tbH);
+    const th = m.tbH, tw = m.tbW, tx = ix + iw - tw, nw = Math.max(tx - ix, 0);
+
+    const drawFitText = (txt, xPx, yPx, maxWpx, fsPx, weight, col, align, baseline) => {
+      let fs = fsPx;
+      g.font = `${weight} ${fs}px ${fontStack}`;
+      const w = g.measureText(txt).width;
+      if (maxWpx > 0 && w > maxWpx) {
+        fs = Math.max(mmS(1.4), fs * (maxWpx / w));
+        g.font = `${weight} ${fs}px ${fontStack}`;
+      }
+      g.fillStyle = col;
+      g.textAlign = align;
+      g.textBaseline = baseline;
+      g.fillText(txt, xPx, yPx);
+    };
+
+    if (nw >= 35) {
+      const hdrH = isA3 ? 6.0 : 5.2;
+      g.fillStyle = "#ffffff";
+      g.fillRect(mmX(ix), mmS(tbYTop), mmS(nw), mmS(th));
+      g.fillStyle = isMono ? "#ffffff" : "#f1f5f9";
+      g.fillRect(mmX(ix), mmS(tbYTop), mmS(nw), mmS(hdrH));
+
+      g.strokeStyle = "#000000";
+      g.lineWidth = mmS(0.48);
+      g.strokeRect(mmX(ix), mmS(tbYTop), mmS(nw), mmS(th));
+      g.lineWidth = mmS(0.30);
+      g.strokeRect(mmX(ix), mmS(tbYTop), mmS(nw), mmS(hdrH));
+
+      drawFitText("주석 / 가공 특기사항 (NOTES)", mmX(ix + 2.2), mmS(tbYTop + hdrH * 0.52), mmS(nw - 4.4), mmS(isA3 ? 2.5 : 2.15), "700", "#000000", "left", "middle");
+
+      const rawNotes = (sheet.notes || "").trim();
+      const noteLines = rawNotes
+        ? rawNotes.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
+        : ["• 일반공차: ±0.2mm / 절곡각도: ±1°", "• 가공 후 버(Burr) 및 날카로운 모서리 제거"];
+      const nFs = noteLines.length <= 2 ? (isA3 ? 3.3 : 2.75) : noteLines.length <= 4 ? (isA3 ? 2.7 : 2.25) : (isA3 ? 2.1 : 1.8);
+      const step = Math.min((th - hdrH - 2.4) / Math.max(noteLines.length, 1), nFs * 1.6);
+      noteLines.slice(0, 7).forEach((ln, li) => {
+        const ny = tbYTop + hdrH + 1.8 + li * step;
+        const isWarn = !isMono && /마스킹|용접/.test(ln);
+        const isBold = /마스킹|용접|스탠드|버링|사발|사라/.test(ln);
+        drawFitText(ln.slice(0, 64), mmX(ix + 2.4), mmS(ny), mmS(nw - 4.8), mmS(nFs), isBold ? "700" : "500", isWarn ? "#991b1b" : "#000000", "left", "top");
+      });
+    }
+
+    // 3-Row Sheet-Metal Title Block
+    g.fillStyle = "#ffffff";
+    g.fillRect(mmX(tx), mmS(tbYTop), mmS(tw), mmS(th));
+    g.strokeStyle = "#000000";
+    g.lineWidth = mmS(0.50);
+    g.strokeRect(mmX(tx), mmS(tbYTop), mmS(tw), mmS(th));
+
+    const y1 = tbYTop + th * 0.38, y2 = tbYTop + th * 0.69, yBot = tbYTop + th;
+    const t1 = tx + tw * 0.24, t2 = tx + tw * 0.74, t3 = tx + tw * 0.826, t4 = tx + tw * 0.913;
+    const m1 = tx + tw * 0.24, m2 = tx + tw * 0.42, m3 = tx + tw * 0.64;
+    const b1 = tx + tw * 0.30, b2 = tx + tw * 0.50, b3 = tx + tw * 0.66, b4 = tx + tw * 0.88;
+
+    g.lineWidth = mmS(0.30);
+    g.beginPath();
+    g.moveTo(mmX(tx), mmS(y1)); g.lineTo(mmX(tx + tw), mmS(y1));
+    g.moveTo(mmX(tx), mmS(y2)); g.lineTo(mmX(tx + tw), mmS(y2));
+    [t1, t2].forEach((x) => { g.moveTo(mmX(x), mmS(tbYTop)); g.lineTo(mmX(x), mmS(y1)); });
+    [m1, m2, m3].forEach((x) => { g.moveTo(mmX(x), mmS(y1)); g.lineTo(mmX(x), mmS(y2)); });
+    [b1, b2, b3, b4].forEach((x) => { g.moveTo(mmX(x), mmS(y2)); g.lineTo(mmX(x), mmS(yBot)); });
+    g.stroke();
+
+    g.lineWidth = mmS(0.20);
+    g.beginPath();
+    [t3, t4].forEach((x) => { g.moveTo(mmX(x), mmS(tbYTop)); g.lineTo(mmX(x), mmS(y1)); });
+    g.stroke();
+
+    const lblFs = isA3 ? 1.75 : 1.5;
+    const valFs = isA3 ? 2.9 : 2.45;
+    const ttlFs = isA3 ? 3.45 : 2.95;
+    const lblCol = isMono ? "#000000" : "#475569";
+
+    const cell = (x0, yTopC, x1, yBotC, label, val, fs = valFs, bold = false, col = "#000000") => {
+      const cw = x1 - x0, ch = yBotC - yTopC;
+      drawFitText(label, mmX(x0 + 1.1), mmS(yTopC + 1.0), mmS(cw - 2.2), mmS(lblFs), "500", lblCol, "left", "top");
+      drawFitText(String(val || "-"), mmX((x0 + x1) * 0.5), mmS(yTopC + ch * 0.68), mmS(cw - 2.2), mmS(fs), bold ? "700" : "500", isMono ? "#000000" : col, "center", "middle");
+    };
+
+    const orientKr = orientation === "landscape" ? "가로" : "세로";
+    cell(tx, tbYTop, t1, y1, "프로젝트", (sheet.project || "프로젝트").slice(0, 18), valFs - 0.15, true);
+    cell(t1, tbYTop, t2, y1, "도면명 / 품명 (TITLE)", (sheet.title || `도면 ${sheetIndex}`).slice(0, 36), ttlFs, true);
+    cell(t2, tbYTop, t3, y1, "작성", sheet.author || "-", valFs - 0.35);
+    cell(t3, tbYTop, t4, y1, "검토", sheet.checker || "-", valFs - 0.35);
+    cell(t4, tbYTop, tx + tw, y1, "승인", sheet.approver || "-", valFs - 0.35);
+
+    cell(tx, y1, m1, y2, "재질 (MAT.)", sheet.material || "-", valFs, true, "#1d4ed8");
+    cell(m1, y1, m2, y2, "두께 (T)", sheet.thickness || "-", valFs, true, "#1d4ed8");
+    cell(m2, y1, m3, y2, "수량 (QTY)", sheet.quantity || "-", valFs - 0.1, true);
+    cell(m3, y1, tx + tw, y2, "표면처리 / 도장 (FINISH)", (sheet.finish || "-").slice(0, 20), valFs - 0.1, true, sheet.finish ? "#991b1b" : "#000000");
+
+    cell(tx, y2, b1, yBot, "도면번호 / 품번", (sheet.drawingNo || `DWG-00${sheetIndex}`).slice(0, 24), valFs - 0.15, true);
+    cell(b1, y2, b2, yBot, "축척", sheet.scaleLabel || "NS", valFs - 0.2);
+    cell(b2, y2, b3, yBot, "용지", `${paper} ${orientKr}`, valFs - 0.2);
+    cell(b3, y2, b4, yBot, "출력날짜", sheet.printDate || new Date().toISOString().slice(0, 10), valFs - 0.15);
+    cell(b4, y2, tx + tw, yBot, "시트", `${sheetIndex}/${totalSheets}`, valFs - 0.15, true);
+
+    return c;
+  }
+
+  function renderSheetToPngBlob(entitiesById, sheet, sheetIndex = 1, totalSheets = 1, opts = {}) {
+    return new Promise((resolve, reject) => {
+      try {
+        const canvas = renderSheetToHighResCanvas(entitiesById, sheet, sheetIndex, totalSheets, opts);
+        canvas.toBlob((blob) => {
+          if (blob) resolve(blob);
+          else reject(new Error("PNG 이미지 생성 실패"));
+        }, "image/png");
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  function renderSheetsToImagePdfBlob(entitiesById, sheets, opts = {}) {
+    // Ultra-compatible A3/A4 PDF: renders each sheet at native 300 DPI (4961x3508 for A3!)
+    // and embeds as a single opaque high-quality RGB JPEG on exact ISO Portrait-or-Landscape PDF page.
+    // Completely bypasses Chrome/Windows GDI A3 vector & multi-XObject bugs!
+    const jsPDFCtor = (typeof window !== "undefined" && window.jspdf && window.jspdf.jsPDF) || opts.jsPDF;
+    if (!jsPDFCtor) throw new Error("PDF 엔진(jsPDF)이 로드되지 않았습니다.");
+
+    let doc = null;
+    const total = sheets.length;
+    sheets.forEach((sheet, idx) => {
+      const paper = (sheet.paper || "A4").toUpperCase();
+      const orientation = sheet.orientation || "landscape";
+      const [shortSide, longSide] = PAPER_MM[paper] || PAPER_MM.A4;
+      const pw = orientation === "portrait" ? shortSide : longSide;
+      const ph = orientation === "portrait" ? longSide : shortSide;
+
+      const canvas = renderSheetToHighResCanvas(entitiesById, sheet, idx + 1, total, { ...opts, dpi: 300 });
+      const dataUrl = canvas.toDataURL("image/jpeg", 0.96);
+
+      if (!doc) {
+        doc = new jsPDFCtor({ orientation, unit: "mm", format: paper.toLowerCase(), compress: true });
+      } else {
+        doc.addPage(paper.toLowerCase(), orientation);
+      }
+      doc.addImage(dataUrl, "JPEG", 0, 0, pw, ph, undefined, "NONE");
+    });
+    return doc.output("blob");
+  }
+
+  // =========================================================================
   // 6. Pure-JS Cleaned DXF Exporter (No Server Needed!)
   // =========================================================================
   function exportSheetToDxfInBrowser(entitiesById, sheet) {
@@ -1996,6 +2337,8 @@
     autoDetectGroupsJS,
     renderSheetsToVectorPrintHtml,
     renderSheetsToVectorPdfBlob,
+    renderSheetToPngBlob,
+    renderSheetsToImagePdfBlob,
     exportSheetToDxfInBrowser,
   };
 })();

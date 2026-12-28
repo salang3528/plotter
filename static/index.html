@@ -368,10 +368,13 @@
                 <button id="btnDownloadCurrentPdf" class="btn btn-sm btn-secondary">
                   ⬇ PDF 저장
                 </button>
-                <button id="btnDownloadCurrentDxf" class="btn btn-sm btn-secondary">
-                  📐 도곽 DXF 저장
+                <button id="btnDownloadCurrentPng" class="btn btn-sm btn-secondary" title="300 DPI 초고해상도 PNG 이미지 저장 (A3: 4961×3508px)">
+                  🖼️ 300DPI PNG
                 </button>
               </div>
+              <button id="btnDownloadCurrentDxf" class="btn btn-sm btn-secondary full-width">
+                📐 정리된 도곽 DXF 저장
+              </button>
               <button id="btnDeleteActiveSheet" class="btn btn-sm btn-danger-outline full-width">
                 🗑 이 도곽 삭제
               </button>
@@ -395,6 +398,7 @@
           </select>
           <button id="btnBrowserPrint" class="btn btn-primary">🖨 프린터 인쇄</button>
           <button id="btnOpenPdfTab" class="btn btn-secondary" title="새 탭의 기본 PDF 뷰어에서 열어 인쇄">↗ 새 탭 PDF</button>
+          <button id="btnModalDownloadPng" class="btn btn-secondary" title="A3/A4 원본 300DPI 고해상도 PNG로 저장 (사진 뷰어에서 인쇄 테스트용)">🖼️ 300DPI PNG</button>
           <button id="btnWindowsDirectPrint" class="btn btn-secondary">⚡ 기본 프린터 즉시 출력</button>
           <button id="btnModalDownloadPdf" class="btn btn-success">⬇ PDF 다운로드</button>
           <button class="btn btn-icon" data-close="printModal">✕</button>

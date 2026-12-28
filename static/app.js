@@ -181,6 +181,7 @@
     chkZones: $("chkZones"),
     btnExportCurrentPdf: $("btnExportCurrentPdf"),
     btnDownloadCurrentPdf: $("btnDownloadCurrentPdf"),
+    btnDownloadCurrentPng: $("btnDownloadCurrentPng"),
     btnDownloadCurrentDxf: $("btnDownloadCurrentDxf"),
     btnDeleteActiveSheet: $("btnDeleteActiveSheet"),
     printModal: $("printModal"),
@@ -189,6 +190,7 @@
     pdfPreviewFrame: $("pdfPreviewFrame"),
     btnBrowserPrint: $("btnBrowserPrint"),
     btnOpenPdfTab: $("btnOpenPdfTab"),
+    btnModalDownloadPng: $("btnModalDownloadPng"),
     btnWindowsDirectPrint: $("btnWindowsDirectPrint"),
     btnModalDownloadPdf: $("btnModalDownloadPdf"),
     settingsModal: $("settingsModal"),
@@ -2374,6 +2376,54 @@
       setLoading(false);
     }
   });
+
+  async function downloadPngForSheet(sheet, sheetIndex = 1, totalSheets = 1) {
+    if (!sheet) return;
+    setLoading(true, `300 DPI 초고해상도 ${sheet.paper} PNG 이미지 생성 중...`);
+    try {
+      await new Promise((r) => setTimeout(r, 20));
+      const blob = await window.CadClientEngine.renderSheetToPngBlob(
+        state.entitiesById,
+        sheet,
+        sheetIndex,
+        totalSheets,
+        {
+          colorMode: els.selectColorMode.value,
+          textScale: Number(els.selectTextScale.value) || 1.25,
+          lineBoost: Number(els.selectLineBoost.value) || 1.05,
+          showZones: els.chkZones.checked,
+          dpi: 300,
+        }
+      );
+      const fname = `${sheet.drawingNo}_${sheet.title}_${sheet.paper}_300DPI.png`;
+      const url = URL.createObjectURL(blob);
+      triggerBlobDownload(url, fname);
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+      showToast(`300 DPI ${sheet.paper} PNG 저장 완료! (Windows 사진 뷰어 등에서 바로 인쇄 가능)`);
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  if (els.btnDownloadCurrentPng) {
+    els.btnDownloadCurrentPng.addEventListener("click", () => {
+      const s = getActiveSheet();
+      if (!s) return showToast("먼저 도곽을 선택해 주세요.");
+      const idx = state.sheets.findIndex((x) => x.id === s.id) + 1;
+      downloadPngForSheet(s, idx || 1, state.sheets.length || 1);
+    });
+  }
+
+  if (els.btnModalDownloadPng) {
+    els.btnModalDownloadPng.addEventListener("click", () => {
+      const s = state.previewSheets?.[0] || getActiveSheet();
+      if (!s) return;
+      const idx = state.sheets.findIndex((x) => x.id === s.id) + 1;
+      downloadPngForSheet(s, idx || 1, state.sheets.length || 1);
+    });
+  }
 
   els.btnDownloadCurrentDxf.addEventListener("click", async () => {
     const s = getActiveSheet();
